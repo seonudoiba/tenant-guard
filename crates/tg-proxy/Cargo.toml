@@ -1,0 +1,19 @@
+[package]
+name = "tg-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tg-observe = { version = "0.0.1", path = "../tg-observe" }
+tg-policy = { version = "0.0.1", path = "../tg-policy" }
+tg-protocol = { version = "0.0.1", path = "../tg-protocol" }
+tg-sql = { version = "0.0.1", path = "../tg-sql" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
+tracing = "0.1.45"
+
+[lints]
+workspace = true

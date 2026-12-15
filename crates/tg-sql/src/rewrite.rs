@@ -1,0 +1,1132 @@
+//! The rewriter.
+//!
+//! Every table reference is classified against the registry. Tenant tables get a
+//! predicate in the WHERE clause of their scope (or in the ON clause of the outer
+//! join that makes them nullable), derived tables get an `EXISTS` on their parent,
+//! and writes are checked. Nested queries (subqueries, derived tables, CTEs) are
+//! rewritten recursively, each in its own scope.
+//!
+//! As a final safety net, every relation in the rewritten statement must have been
+//! seen by the rewriter; otherwise the statement is refused (`unhandled_relation`).
+//! This keeps the rewriter fail-closed when the parser grows new syntax.
+
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{
+    Assignment, AssignmentTarget, BinaryOperator, ContextModifier, Delete, Expr, FromTable, Ident,
+    Insert, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnInsert, Query, Select,
+    SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Update, Use,
+    Value, VisitMut, VisitorMut, visit_expressions, visit_relations,
+};
+use sqlparser::dialect::MySqlDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Location;
+use tg_policy::{Lookup, Registry, TableKind, Tenant, TenantId};
+
+use crate::functions;
+use crate::refusal::{Reason, Refusal};
+use crate::strict;
+
+/// The session variable the application uses to bind a tenant.
+pub const TENANT_VARIABLE: &str = "@__tenant";
+
+type R<T> = Result<T, Refusal>;
+
+/// Names of CTEs visible in a scope (lowercase).
+type Scope = Vec<String>;
+
+/// What the rewriter needs to know about the session.
+#[derive(Debug, Clone, Copy)]
+pub struct Context<'a> {
+    pub registry: &'a Registry,
+    pub tenant: &'a Tenant,
+    /// Refuse statements that filter on a different tenant.
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Set,
+    Transaction,
+    Show,
+    Use,
+    Other,
+}
+
+impl StatementKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StatementKind::Select => "select",
+            StatementKind::Insert => "insert",
+            StatementKind::Update => "update",
+            StatementKind::Delete => "delete",
+            StatementKind::Set => "set",
+            StatementKind::Transaction => "transaction",
+            StatementKind::Show => "show",
+            StatementKind::Use => "use",
+            StatementKind::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// `SET @__tenant = '<token>'`: the proxy verifies and binds; never forwarded.
+    Bind { token: String },
+    /// Forward the original statement unchanged.
+    Pass,
+    /// Forward this statement instead.
+    Rewrite {
+        sql: String,
+        /// Zero-based indexes of `?` parameters that must equal the tenant id when
+        /// the prepared statement is executed.
+        param_checks: Vec<usize>,
+    },
+    Refuse(Refusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Analysis {
+    pub kind: StatementKind,
+    pub outcome: Outcome,
+    /// Tables referenced, lowercase, as written (for the audit log).
+    pub tables: Vec<String>,
+}
+
+/// Parses and analyzes one statement for a session.
+pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
+    let mut stmts = match Parser::parse_sql(&MySqlDialect {}, sql) {
+        Ok(s) => s,
+        Err(e) => {
+            return Analysis {
+                kind: StatementKind::Other,
+                outcome: Outcome::Refuse(Refusal::new(Reason::Unparseable, e.to_string())),
+                tables: vec![],
+            };
+        }
+    };
+    if stmts.len() != 1 {
+        return Analysis {
+            kind: StatementKind::Other,
+            outcome: Outcome::Refuse(Refusal::new(
+                Reason::MultiStatement,
+                format!("expected one statement, found {}", stmts.len()),
+            )),
+            tables: vec![],
+        };
+    }
+    let mut stmt = stmts.remove(0);
+    let kind = kind_of(&stmt);
+
+    if let Some(bind) = bind_token(&stmt) {
+        let outcome = match bind {
+            Ok(token) => Outcome::Bind { token },
+            Err(r) => Outcome::Refuse(r),
+        };
+        return Analysis { kind, outcome, tables: vec![] };
+    }
+
+    let tables = relation_keys(&stmt);
+    let outcome = match ctx.tenant {
+        Tenant::All => Outcome::Pass,
+        Tenant::AllReadOnly => {
+            if is_read_only(&stmt) {
+                Outcome::Pass
+            } else {
+                Outcome::Refuse(Refusal::new(
+                    Reason::ReadonlyPlatform,
+                    "read-only platform session cannot write",
+                ))
+            }
+        }
+        Tenant::One(id) => match rewrite_for_tenant(&mut stmt, ctx, id) {
+            Ok(o) => o,
+            Err(r) => Outcome::Refuse(r),
+        },
+    };
+    let mut tables = tables;
+    tables.sort();
+    tables.dedup();
+    Analysis { kind, outcome, tables }
+}
+
+fn kind_of(stmt: &Statement) -> StatementKind {
+    match stmt {
+        Statement::Query(_) => StatementKind::Select,
+        Statement::Insert(_) => StatementKind::Insert,
+        Statement::Update(_) => StatementKind::Update,
+        Statement::Delete(_) => StatementKind::Delete,
+        Statement::Set(_) => StatementKind::Set,
+        Statement::StartTransaction { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. } => StatementKind::Transaction,
+        Statement::ShowVariables { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowCollation { .. }
+        | Statement::ShowCharset(_) => StatementKind::Show,
+        Statement::Use(_) => StatementKind::Use,
+        _ => StatementKind::Other,
+    }
+}
+
+fn is_read_only(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Query(q) => !query_writes(q),
+        Statement::Set(set) => session_set_ok(set),
+        _ => matches!(
+            kind_of(stmt),
+            StatementKind::Transaction | StatementKind::Show | StatementKind::Use
+        ),
+    }
+}
+
+fn query_writes(q: &Query) -> bool {
+    fn setexpr_writes(e: &SetExpr) -> bool {
+        match e {
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => true,
+            SetExpr::Query(q) => query_writes(q),
+            SetExpr::SetOperation { left, right, .. } => setexpr_writes(left) || setexpr_writes(right),
+            _ => false,
+        }
+    }
+    setexpr_writes(&q.body)
+}
+
+/// `SET @__tenant = '...'` → the token. Any other mention of the variable in a SET
+/// is refused so that it can never reach the database.
+fn bind_token(stmt: &Statement) -> Option<R<String>> {
+    let Statement::Set(set) = stmt else { return None };
+    let is_tenant_var = |n: &ObjectName| n.to_string().eq_ignore_ascii_case(TENANT_VARIABLE);
+    match set {
+        Set::SingleAssignment { scope: None, variable, values, .. } if is_tenant_var(variable) => {
+            Some(match values.as_slice() {
+                [Expr::Value(v)] => match &v.value {
+                    Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Ok(s.clone()),
+                    _ => Err(Refusal::new(Reason::BadBind, "the tenant token must be a string literal")),
+                },
+                _ => Err(Refusal::new(Reason::BadBind, "the tenant token must be a string literal")),
+            })
+        }
+        Set::SingleAssignment { variable, .. } if is_tenant_var(variable) => {
+            Some(Err(Refusal::new(Reason::BadBind, "malformed tenant binding")))
+        }
+        Set::ParenthesizedAssignments { variables, .. } if variables.iter().any(is_tenant_var) => {
+            Some(Err(Refusal::new(Reason::BadBind, "bind the tenant in its own SET statement")))
+        }
+        Set::MultipleAssignments { assignments } if assignments.iter().any(|a| is_tenant_var(&a.name)) => {
+            Some(Err(Refusal::new(Reason::BadBind, "bind the tenant in its own SET statement")))
+        }
+        _ => None,
+    }
+}
+
+/// Session-level SETs are allowed; GLOBAL / PERSIST and role changes are not.
+fn session_set_ok(set: &Set) -> bool {
+    let var_ok = |scope: &Option<ContextModifier>, name: &ObjectName| {
+        let n = name.to_string().to_ascii_lowercase();
+        !matches!(scope, Some(ContextModifier::Global))
+            && !n.starts_with("@@global.")
+            && !n.starts_with("@@persist")
+    };
+    match set {
+        Set::SingleAssignment { scope, variable, .. } => var_ok(scope, variable),
+        Set::ParenthesizedAssignments { variables, .. } => variables.iter().all(|v| var_ok(&None, v)),
+        Set::MultipleAssignments { assignments } => assignments.iter().all(|a| var_ok(&a.scope, &a.name)),
+        Set::SetNames { .. } | Set::SetNamesDefault {} | Set::SetTimeZone { .. } => true,
+        Set::SetTransaction { session, .. } => *session,
+        _ => false,
+    }
+}
+
+fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) -> R<Outcome> {
+    if ctx.strict {
+        strict::check(stmt, ctx.registry, id)?;
+    }
+    let placeholders = placeholder_order(stmt);
+    let mut rw = Rewriter::new(ctx.registry, id);
+    match stmt {
+        Statement::Query(q) => rw.rewrite_query(q, &Scope::new())?,
+        Statement::Insert(ins) => rw.rewrite_insert(ins)?,
+        Statement::Update(up) => rw.rewrite_update(up)?,
+        Statement::Delete(del) => rw.rewrite_delete(del)?,
+        Statement::Set(set) => {
+            if !session_set_ok(set) {
+                return Err(Refusal::new(Reason::ForbiddenStatement, "only session variables may be set"));
+            }
+            rw.visit_subqueries(set, &Scope::new())?;
+        }
+        Statement::Use(u) => {
+            let name = match u {
+                Use::Object(n) | Use::Database(n) | Use::Schema(n) => n.to_string(),
+                _ => return Err(Refusal::new(Reason::ForbiddenStatement, "unsupported USE")),
+            };
+            let name = name.trim_matches('`');
+            if !ctx.registry.guards_schema(name) {
+                return Err(Refusal::new(Reason::ForeignSchema, format!("schema `{name}` is not guarded")));
+            }
+        }
+        _ => match kind_of(stmt) {
+            StatementKind::Transaction | StatementKind::Show => {}
+            _ => {
+                return Err(Refusal::new(
+                    Reason::ForbiddenStatement,
+                    "statement is not allowed in a tenant session",
+                ));
+            }
+        },
+    }
+    rw.audit_relations(stmt)?;
+    check_functions(stmt)?;
+
+    if !rw.changed {
+        if !rw.param_checks.is_empty() {
+            // Unchanged text but a placeholder must be checked at execute time.
+            return Ok(Outcome::Rewrite {
+                sql: stmt.to_string(),
+                param_checks: rw.param_indexes(&placeholders),
+            });
+        }
+        return Ok(Outcome::Pass);
+    }
+    Ok(Outcome::Rewrite {
+        sql: stmt.to_string(),
+        param_checks: rw.param_indexes(&placeholders),
+    })
+}
+
+/// Only built-in functions may be called: a stored function can read any table.
+fn check_functions(stmt: &Statement) -> R<()> {
+    let flow = visit_expressions(stmt, |e| {
+        if let Expr::Function(f) = e {
+            let ok = match f.name.0.as_slice() {
+                [ObjectNamePart::Identifier(i)] => functions::is_builtin(&i.value),
+                _ => false,
+            };
+            if !ok {
+                return ControlFlow::Break(Refusal::new(
+                    Reason::UnknownFunction,
+                    format!("`{}` is not a built-in function", f.name),
+                ));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    match flow {
+        ControlFlow::Break(r) => Err(r),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// Position of every `?` placeholder, in text order.
+fn placeholder_order(stmt: &Statement) -> HashMap<(u64, u64), usize> {
+    let mut locs: Vec<(u64, u64)> = Vec::new();
+    let _ = visit_expressions(stmt, |e| {
+        if let Expr::Value(v) = e {
+            if matches!(v.value, Value::Placeholder(_)) {
+                locs.push((v.span.start.line, v.span.start.column));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    locs.sort_unstable();
+    locs.into_iter().enumerate().map(|(i, l)| (l, i)).collect()
+}
+
+fn relation_keys(stmt: &Statement) -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = visit_relations(stmt, |r| {
+        out.push(name_key(r));
+        ControlFlow::<()>::Continue(())
+    });
+    out
+}
+
+fn name_key(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .map(|p| match p {
+            ObjectNamePart::Identifier(i) => i.value.to_ascii_lowercase(),
+            ObjectNamePart::Function(f) => format!("{f}").to_ascii_lowercase(),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Splits `schema.table` / `table` into its parts.
+fn split_name(name: &ObjectName) -> R<(Option<&str>, &str)> {
+    let mut idents = Vec::with_capacity(2);
+    for p in &name.0 {
+        match p {
+            ObjectNamePart::Identifier(i) => idents.push(i.value.as_str()),
+            ObjectNamePart::Function(_) => {
+                return Err(Refusal::new(Reason::Unsupported, format!("table name `{name}`")));
+            }
+        }
+    }
+    match idents.as_slice() {
+        [t] => Ok((None, t)),
+        [s, t] => Ok((Some(s), t)),
+        _ => Err(Refusal::new(Reason::Unsupported, format!("table name `{name}`"))),
+    }
+}
+
+fn last_ident(name: &ObjectName) -> Option<String> {
+    match name.0.last() {
+        Some(ObjectNamePart::Identifier(i)) => Some(i.value.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Identifier for generated SQL: quoted unless it is a plain lowercase name.
+fn ident(s: &str) -> Ident {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !s.starts_with(|c: char| c.is_ascii_digit());
+    if plain { Ident::new(s) } else { Ident::with_quote('`', s) }
+}
+
+fn tenant_literal(id: &TenantId) -> Expr {
+    match id {
+        TenantId::Int(n) => Expr::value(Value::Number(n.to_string(), false)),
+        TenantId::Str(s) => Expr::value(Value::SingleQuotedString(s.clone())),
+    }
+}
+
+/// `left = right`.
+fn eq(left: Expr, right: Expr) -> Expr {
+    Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::Eq, right: Box::new(right) }
+}
+
+fn column(qualifier: &[Ident], col: &str) -> Expr {
+    let mut parts = qualifier.to_vec();
+    parts.push(ident(col));
+    if parts.len() == 1 { Expr::Identifier(parts.remove(0)) } else { Expr::CompoundIdentifier(parts) }
+}
+
+/// `(existing) AND p1 AND p2 ...`. The existing condition is always parenthesized,
+/// so the added predicates can never be absorbed by an OR / XOR in it.
+fn and_all(existing: Option<Expr>, preds: Vec<Expr>) -> Option<Expr> {
+    let mut acc = existing.map(|e| Expr::Nested(Box::new(e)));
+    for p in preds {
+        acc = Some(match acc {
+            None => p,
+            Some(a) => Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(p) },
+        });
+    }
+    acc
+}
+
+fn parse_expr(sql: &str) -> R<Expr> {
+    Parser::new(&MySqlDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut p| p.parse_expr())
+        .map_err(|e| Refusal::new(Reason::Unsupported, format!("internal: {e}")))
+}
+
+/// Does a literal equal the tenant id? `?` is accepted and checked at execute time.
+enum LiteralCheck {
+    Equal,
+    Placeholder(Location),
+    Different,
+}
+
+fn check_literal(e: &Expr, id: &TenantId) -> LiteralCheck {
+    let Expr::Value(v) = e else { return LiteralCheck::Different };
+    let equal = match (&v.value, id) {
+        (Value::Placeholder(_), _) => return LiteralCheck::Placeholder(v.span.start),
+        (Value::Number(n, _), TenantId::Int(t)) => n.parse::<i64>().ok() == Some(*t),
+        (Value::SingleQuotedString(s), TenantId::Int(t)) => s.parse::<i64>().ok() == Some(*t),
+        (Value::SingleQuotedString(s), TenantId::Str(t)) => s == t,
+        _ => false,
+    };
+    if equal { LiteralCheck::Equal } else { LiteralCheck::Different }
+}
+
+/// A table seen in the current statement or scope.
+#[derive(Debug, Clone)]
+struct TableRef {
+    /// Alias if given, else the table name (lowercase).
+    qual: String,
+    kind: Option<TableKind>,
+}
+
+struct Rewriter<'a> {
+    reg: &'a Registry,
+    id: &'a TenantId,
+    /// Relation keys the rewriter classified (multiset).
+    handled: HashMap<String, usize>,
+    /// Tables seen by the last `walk_twj`, for write checks.
+    seen: Vec<TableRef>,
+    param_checks: Vec<Location>,
+    changed: bool,
+    alias_seq: usize,
+    dummy: Query,
+}
+
+impl<'a> Rewriter<'a> {
+    fn new(reg: &'a Registry, id: &'a TenantId) -> Self {
+        let dummy = match Parser::parse_sql(&MySqlDialect {}, "SELECT 1").map(|mut v| v.remove(0)) {
+            Ok(Statement::Query(q)) => *q,
+            _ => unreachable!("`SELECT 1` always parses"),
+        };
+        Rewriter {
+            reg,
+            id,
+            handled: HashMap::new(),
+            seen: Vec::new(),
+            param_checks: Vec::new(),
+            changed: false,
+            alias_seq: 0,
+            dummy,
+        }
+    }
+
+    fn mark(&mut self, name: &ObjectName) {
+        *self.handled.entry(name_key(name)).or_default() += 1;
+    }
+
+    fn param_indexes(&self, order: &HashMap<(u64, u64), usize>) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .param_checks
+            .iter()
+            .filter_map(|l| order.get(&(l.line, l.column)).copied())
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Every relation in the final statement must have been classified.
+    fn audit_relations(&self, stmt: &Statement) -> R<()> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let _ = visit_relations(stmt, |r| {
+            *counts.entry(name_key(r)).or_default() += 1;
+            ControlFlow::<()>::Continue(())
+        });
+        for (name, n) in counts {
+            if self.handled.get(&name).copied().unwrap_or(0) < n {
+                return Err(Refusal::new(
+                    Reason::UnhandledRelation,
+                    format!("`{name}` appears in a position the rewriter does not understand"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrites every query nested inside `node` (subqueries, derived tables,
+    /// EXISTS, IN (SELECT ...)), each exactly once, in `scope`.
+    fn visit_subqueries<T: VisitMut>(&mut self, node: &mut T, scope: &Scope) -> R<()> {
+        struct V<'r, 'a> {
+            rw: &'r mut Rewriter<'a>,
+            scope: &'r Scope,
+            stack: Vec<Query>,
+        }
+        impl VisitorMut for V<'_, '_> {
+            type Break = Refusal;
+            fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<Refusal> {
+                // Take the query out so the visitor does not descend into it again;
+                // it walks the (table-less) placeholder instead.
+                let mut taken = std::mem::replace(q, self.rw.dummy.clone());
+                if let Err(e) = self.rw.rewrite_query(&mut taken, self.scope) {
+                    return ControlFlow::Break(e);
+                }
+                self.stack.push(taken);
+                ControlFlow::Continue(())
+            }
+            fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<Refusal> {
+                if let Some(done) = self.stack.pop() {
+                    *q = done;
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut v = V { rw: self, scope, stack: Vec::new() };
+        match node.visit(&mut v) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(e) => Err(e),
+        }
+    }
+
+    // ---------------------------------------------------------------- queries
+
+    fn rewrite_query(&mut self, q: &mut Query, scope: &Scope) -> R<()> {
+        let mut inner = scope.clone();
+        if let Some(with) = &mut q.with {
+            let names: Vec<String> =
+                with.cte_tables.iter().map(|c| c.alias.name.value.to_ascii_lowercase()).collect();
+            if let Some(n) = names.iter().find(|n| self.reg.is_registered(n)) {
+                return Err(Refusal::new(
+                    Reason::CteShadowsTable,
+                    format!("CTE `{n}` has the same name as a registered table"),
+                ));
+            }
+            for (i, cte) in with.cte_tables.iter_mut().enumerate() {
+                let mut s = scope.clone();
+                if with.recursive {
+                    s.extend(names.iter().cloned());
+                } else {
+                    s.extend(names[..i].iter().cloned());
+                }
+                self.rewrite_query(&mut cte.query, &s)?;
+            }
+            inner.extend(names);
+        }
+        self.rewrite_setexpr(&mut q.body, &inner)?;
+
+        // ORDER BY, LIMIT and the rest may hold subqueries too.
+        let with = q.with.take();
+        let body = std::mem::replace(&mut q.body, self.dummy.body.clone());
+        let r = self
+            .visit_subqueries(&mut q.order_by, &inner)
+            .and_then(|_| self.visit_subqueries(&mut q.limit_clause, &inner))
+            .and_then(|_| self.visit_subqueries(&mut q.fetch, &inner));
+        q.with = with;
+        q.body = body;
+        r
+    }
+
+    fn rewrite_setexpr(&mut self, e: &mut SetExpr, scope: &Scope) -> R<()> {
+        match e {
+            SetExpr::Select(s) => self.rewrite_select(s, scope),
+            SetExpr::Query(q) => self.rewrite_query(q, scope),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.rewrite_setexpr(left, scope)?;
+                self.rewrite_setexpr(right, scope)
+            }
+            SetExpr::Values(v) => self.visit_subqueries(v, scope),
+            SetExpr::Table(_) => Err(Refusal::new(Reason::Unsupported, "TABLE statement")),
+            _ => Err(Refusal::new(Reason::Unsupported, "data-changing statement inside a query")),
+        }
+    }
+
+    fn rewrite_select(&mut self, sel: &mut Select, scope: &Scope) -> R<()> {
+        if sel.into.is_some() {
+            return Err(Refusal::new(Reason::Unsupported, "SELECT ... INTO"));
+        }
+        let mut preds = Vec::new();
+        for twj in &mut sel.from {
+            preds.extend(self.walk_twj(twj, scope)?);
+        }
+        if !preds.is_empty() {
+            self.changed = true;
+            sel.selection = and_all(sel.selection.take(), preds);
+        }
+        self.visit_subqueries(sel, scope)
+    }
+
+    /// Walks a FROM item. Predicates for tables on a nullable side of an outer join
+    /// are placed in that join's ON clause; the rest are returned for the caller's
+    /// WHERE clause.
+    fn walk_twj(&mut self, twj: &mut TableWithJoins, scope: &Scope) -> R<Vec<Expr>> {
+        let mut pending = self.factor_preds(&mut twj.relation, scope)?;
+        for join in &mut twj.joins {
+            let right = self.factor_preds(&mut join.relation, scope)?;
+            match &mut join.join_operator {
+                JoinOperator::Join(_)
+                | JoinOperator::Inner(_)
+                | JoinOperator::CrossJoin(_)
+                | JoinOperator::StraightJoin(_) => pending.extend(right),
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => {
+                    if !right.is_empty() {
+                        if let JoinConstraint::On(_) = c {
+                            add_to_on(c, right);
+                        } else {
+                            // USING / NATURAL: filter the table inside a derived table;
+                            // the subquery pass adds the predicate there.
+                            wrap_in_derived(&mut join.relation)?;
+                        }
+                        self.changed = true;
+                    }
+                }
+                JoinOperator::Right(c) | JoinOperator::RightOuter(c) => {
+                    let left = std::mem::take(&mut pending);
+                    if !left.is_empty() {
+                        if let JoinConstraint::On(_) = c {
+                            add_to_on(c, left);
+                            self.changed = true;
+                        } else {
+                            return Err(Refusal::new(
+                                Reason::Unsupported,
+                                "RIGHT JOIN without ON over a guarded table",
+                            ));
+                        }
+                    }
+                    pending = right;
+                }
+                other => {
+                    return Err(Refusal::new(Reason::Unsupported, format!("join type {other:?}")));
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    fn factor_preds(&mut self, f: &mut TableFactor, scope: &Scope) -> R<Vec<Expr>> {
+        match f {
+            TableFactor::Table { name, alias, args, .. } => {
+                if args.is_some() {
+                    return Err(Refusal::new(Reason::Unsupported, format!("table function `{name}`")));
+                }
+                self.mark(name);
+                let (schema, table) = split_name(name)?;
+                let lower = table.to_ascii_lowercase();
+                if schema.is_none() && (scope.contains(&lower) || lower == "dual") {
+                    return Ok(vec![]);
+                }
+                let qualifier: Vec<Ident> = match alias {
+                    Some(a) => vec![a.name.clone()],
+                    None => name
+                        .0
+                        .iter()
+                        .filter_map(|p| match p {
+                            ObjectNamePart::Identifier(i) => Some(i.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                let qual = qualifier.last().map(|i| i.value.to_ascii_lowercase()).unwrap_or_default();
+                let lookup = self.reg.lookup(schema, table);
+                let kind = match lookup {
+                    Lookup::Known(k) => Some(k.clone()),
+                    _ => None,
+                };
+                self.seen.push(TableRef { qual, kind });
+                self.read_preds(lookup, &qualifier, name)
+            }
+            // Rewritten by the subquery pass, in its own scope.
+            TableFactor::Derived { .. } => Ok(vec![]),
+            TableFactor::NestedJoin { table_with_joins, alias } => {
+                if alias.is_some() {
+                    return Err(Refusal::new(Reason::Unsupported, "aliased nested join"));
+                }
+                self.walk_twj(table_with_joins, scope)
+            }
+            // Reads only its argument; columns of other tables are already filtered.
+            TableFactor::JsonTable { .. } => Ok(vec![]),
+            other => Err(Refusal::new(Reason::Unsupported, format!("table factor `{other}`"))),
+        }
+    }
+
+    /// Predicates that restrict a table to the tenant, for reading.
+    fn read_preds(&mut self, lookup: Lookup<'_>, qualifier: &[Ident], name: &ObjectName) -> R<Vec<Expr>> {
+        let kind = match lookup {
+            Lookup::Known(k) => k,
+            Lookup::Unknown => {
+                return Err(Refusal::new(Reason::UnknownTable, format!("`{name}` is not in the registry")));
+            }
+            Lookup::ForeignSchema => {
+                return Err(Refusal::new(Reason::ForeignSchema, format!("`{name}` is in an unguarded schema")));
+            }
+            Lookup::SystemSchema => {
+                return Err(Refusal::new(Reason::SystemSchema, format!("`{name}`")));
+            }
+        };
+        match kind {
+            TableKind::Tenant { column: col } => Ok(vec![eq(column(qualifier, col), tenant_literal(self.id))]),
+            TableKind::Root { key, .. } => Ok(vec![eq(column(qualifier, key), tenant_literal(self.id))]),
+            TableKind::Derived { parent, foreign_key, parent_key } => {
+                Ok(vec![self.exists_parent(qualifier, parent, foreign_key, parent_key)?])
+            }
+            TableKind::Global | TableKind::Shared => Ok(vec![]),
+            TableKind::Deny => Err(Refusal::new(Reason::DenyTable, format!("`{name}`"))),
+        }
+    }
+
+    /// `EXISTS (SELECT 1 FROM parent AS __tg_pN WHERE __tg_pN.key = q.fk)`. The
+    /// parent's own tenant predicate is added when the subquery is rewritten.
+    fn exists_parent(&mut self, qualifier: &[Ident], parent: &str, fk: &str, pk: &str) -> R<Expr> {
+        self.alias_seq += 1;
+        let alias = format!("__tg_p{}", self.alias_seq);
+        let parent_sql: Vec<String> = parent.split('.').map(|p| ident(p).to_string()).collect();
+        let sql = format!(
+            "EXISTS (SELECT 1 FROM {} AS {alias} WHERE {alias}.{} = {})",
+            parent_sql.join("."),
+            ident(pk),
+            column(qualifier, fk),
+        );
+        parse_expr(&sql)
+    }
+
+    // ---------------------------------------------------------------- writes
+
+    fn rewrite_insert(&mut self, ins: &mut Insert) -> R<()> {
+        let TableObject::TableName(name) = &ins.table else {
+            return Err(Refusal::new(Reason::Unsupported, "INSERT INTO a table function"));
+        };
+        let name = name.clone();
+        self.mark(&name);
+        let (schema, table) = split_name(&name)?;
+        let kind = match self.reg.lookup(schema, table) {
+            Lookup::Known(k) => k.clone(),
+            Lookup::Unknown => {
+                return Err(Refusal::new(Reason::UnknownTable, format!("`{name}` is not in the registry")));
+            }
+            Lookup::ForeignSchema => return Err(Refusal::new(Reason::ForeignSchema, format!("`{name}`"))),
+            Lookup::SystemSchema => return Err(Refusal::new(Reason::SystemSchema, format!("`{name}`"))),
+        };
+        match &kind {
+            TableKind::Shared => {}
+            TableKind::Tenant { column } => {
+                if ins.replace_into {
+                    return Err(Refusal::new(
+                        Reason::ReplaceIntoTenant,
+                        "REPLACE can delete another tenant's row on a key conflict; use INSERT ... ON DUPLICATE KEY UPDATE",
+                    ));
+                }
+                self.insert_tenant_column(ins, column)?;
+                match &mut ins.on {
+                    None => {}
+                    Some(OnInsert::DuplicateKeyUpdate(assigns)) => self.guard_odku(assigns, &name, column)?,
+                    Some(_) => return Err(Refusal::new(Reason::Unsupported, "ON CONFLICT")),
+                }
+            }
+            TableKind::Derived { .. } => {
+                return Err(Refusal::new(
+                    Reason::DerivedWrite,
+                    format!("inserting into derived table `{name}` is not supported yet"),
+                ));
+            }
+            TableKind::Root { .. } => {
+                return Err(Refusal::new(Reason::RootInsertDelete, format!("`{name}`")));
+            }
+            TableKind::Global => return Err(Refusal::new(Reason::GlobalWrite, format!("`{name}`"))),
+            TableKind::Deny => return Err(Refusal::new(Reason::DenyTable, format!("`{name}`"))),
+        }
+        self.visit_subqueries(ins, &Scope::new())
+    }
+
+    fn insert_tenant_column(&mut self, ins: &mut Insert, col: &str) -> R<()> {
+        let col_l = col.to_ascii_lowercase();
+        // INSERT ... SET a = 1, b = 2
+        if !ins.assignments.is_empty() {
+            let mut found = false;
+            for a in &ins.assignments {
+                if assignment_columns(&a.target).any(|c| c == col_l) {
+                    found = true;
+                    self.require_tenant_value(&a.value, col)?;
+                }
+            }
+            if !found {
+                ins.assignments.push(Assignment {
+                    target: AssignmentTarget::ColumnName(ObjectName::from(vec![ident(col)])),
+                    value: tenant_literal(self.id),
+                });
+                self.changed = true;
+            }
+            return Ok(());
+        }
+        if ins.columns.is_empty() {
+            return Err(Refusal::new(
+                Reason::InsertWithoutColumns,
+                "INSERT into a tenant table needs an explicit column list",
+            ));
+        }
+        let pos = ins.columns.iter().position(|c| last_ident(c).as_deref() == Some(col_l.as_str()));
+        let Some(source) = ins.source.as_mut() else {
+            return Err(Refusal::new(Reason::Unsupported, "INSERT without a source"));
+        };
+        let id = self.id;
+        match (pos, source.body.as_mut()) {
+            (Some(i), SetExpr::Values(values)) => {
+                for row in &mut values.rows {
+                    let e = row.get(i).ok_or_else(|| Refusal::new(Reason::Unsupported, "short VALUES row"))?;
+                    self.require_tenant_value(e, col)?;
+                }
+            }
+            (Some(i), SetExpr::Select(sel)) => match sel.projection.get(i) {
+                Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) => {
+                    let e = e.clone();
+                    self.require_tenant_value(&e, col)?;
+                }
+                _ => {
+                    return Err(Refusal::new(
+                        Reason::TenantMismatch,
+                        format!("`{col}` must be the literal tenant id in INSERT ... SELECT"),
+                    ));
+                }
+            },
+            (None, SetExpr::Values(values)) => {
+                for row in &mut values.rows {
+                    row.content.push(tenant_literal(id));
+                }
+                ins.columns.push(ObjectName::from(vec![ident(col)]));
+                self.changed = true;
+            }
+            (None, SetExpr::Select(sel)) => {
+                sel.projection.push(SelectItem::UnnamedExpr(tenant_literal(id)));
+                ins.columns.push(ObjectName::from(vec![ident(col)]));
+                self.changed = true;
+            }
+            _ => {
+                return Err(Refusal::new(
+                    Reason::Unsupported,
+                    "INSERT source must be VALUES or a single SELECT",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_tenant_value(&mut self, e: &Expr, col: &str) -> R<()> {
+        match check_literal(e, self.id) {
+            LiteralCheck::Equal => Ok(()),
+            LiteralCheck::Placeholder(loc) => {
+                self.param_checks.push(loc);
+                Ok(())
+            }
+            LiteralCheck::Different => Err(Refusal::new(
+                Reason::TenantMismatch,
+                format!("`{col}` must equal the session's tenant"),
+            )),
+        }
+    }
+
+    /// `ON DUPLICATE KEY UPDATE c = v` becomes `c = IF(tenant_col = N, v, c)`: a key
+    /// conflict with another tenant's row then changes nothing in that row.
+    fn guard_odku(&mut self, assigns: &mut [Assignment], table: &ObjectName, col: &str) -> R<()> {
+        let qualifier: Vec<Ident> = table
+            .0
+            .iter()
+            .filter_map(|p| match p {
+                ObjectNamePart::Identifier(i) => Some(i.clone()),
+                _ => None,
+            })
+            .collect();
+        let col_l = col.to_ascii_lowercase();
+        for a in assigns.iter_mut() {
+            if assignment_columns(&a.target).any(|c| c == col_l) {
+                return Err(Refusal::new(
+                    Reason::TenantMismatch,
+                    format!("ON DUPLICATE KEY UPDATE may not change `{col}`"),
+                ));
+            }
+            let AssignmentTarget::ColumnName(target) = &a.target else {
+                return Err(Refusal::new(Reason::Unsupported, "tuple assignment in ON DUPLICATE KEY UPDATE"));
+            };
+            let sql = format!(
+                "IF({} = {}, {}, {})",
+                column(&qualifier, col),
+                tenant_literal(self.id),
+                a.value,
+                target
+            );
+            a.value = parse_expr(&sql)?;
+            self.changed = true;
+        }
+        Ok(())
+    }
+
+    fn rewrite_update(&mut self, up: &mut Update) -> R<()> {
+        if up.from.is_some() {
+            return Err(Refusal::new(Reason::Unsupported, "UPDATE ... FROM"));
+        }
+        self.seen.clear();
+        let preds = self.walk_twj(&mut up.table, &Scope::new())?;
+        let tables = std::mem::take(&mut self.seen);
+        for a in &up.assignments {
+            self.check_update_assignment(a, &tables)?;
+        }
+        if !preds.is_empty() {
+            self.changed = true;
+            up.selection = and_all(up.selection.take(), preds);
+        }
+        self.visit_subqueries(up, &Scope::new())
+    }
+
+    fn check_update_assignment(&mut self, a: &Assignment, tables: &[TableRef]) -> R<()> {
+        let targets: Vec<&ObjectName> = match &a.target {
+            AssignmentTarget::ColumnName(n) => vec![n],
+            AssignmentTarget::Tuple(ns) => ns.iter().collect(),
+        };
+        for target in targets {
+            let parts: Vec<String> = target
+                .0
+                .iter()
+                .filter_map(|p| match p {
+                    ObjectNamePart::Identifier(i) => Some(i.value.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            let Some((col, qual)) = parts.split_last() else { continue };
+            let table = match qual.last() {
+                Some(q) => tables.iter().find(|t| &t.qual == q),
+                None if tables.len() == 1 => tables.first(),
+                None => None,
+            };
+            match table {
+                Some(t) => self.check_column_write(t.kind.as_ref(), col, &a.value)?,
+                None => {
+                    // Unqualified in a multi-table UPDATE: refuse if it could hit any
+                    // protected column of any table in the statement.
+                    for t in tables {
+                        if column_is_sensitive(t.kind.as_ref(), col) || matches!(t.kind, Some(TableKind::Global)) {
+                            return Err(Refusal::new(
+                                Reason::Unsupported,
+                                format!("qualify `{col}` with its table in a multi-table UPDATE"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_column_write(&mut self, kind: Option<&TableKind>, col: &str, value: &Expr) -> R<()> {
+        match kind {
+            Some(TableKind::Tenant { column }) if column.eq_ignore_ascii_case(col) => {
+                self.require_tenant_value(value, column)
+            }
+            Some(TableKind::Derived { foreign_key, .. }) if foreign_key.eq_ignore_ascii_case(col) => Err(
+                Refusal::new(Reason::DerivedWrite, format!("changing `{col}` of a derived table is not supported yet")),
+            ),
+            Some(TableKind::Root { key, protected }) if key.eq_ignore_ascii_case(col) || protected.iter().any(|p| p == col) => {
+                Err(Refusal::new(Reason::RootProtectedColumn, format!("`{col}`")))
+            }
+            Some(TableKind::Global) => Err(Refusal::new(Reason::GlobalWrite, format!("column `{col}`"))),
+            _ => Ok(()),
+        }
+    }
+
+    fn rewrite_delete(&mut self, del: &mut Delete) -> R<()> {
+        let scope = Scope::new();
+        self.seen.clear();
+        let mut preds = Vec::new();
+        // Target names, as written, and the FROM items that hold the actual tables.
+        let targets: Vec<ObjectName>;
+        if let Some(using) = &mut del.using {
+            // DELETE FROM t1, t2 USING t1 JOIN t2 ...
+            for twj in using.iter_mut() {
+                preds.extend(self.walk_twj(twj, &scope)?);
+            }
+            targets = from_tables(&del.from)
+                .iter()
+                .filter_map(|t| match &t.relation {
+                    TableFactor::Table { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            if targets.len() != from_tables(&del.from).len() {
+                return Err(Refusal::new(Reason::Unsupported, "DELETE target"));
+            }
+        } else {
+            let from = match &mut del.from {
+                FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => v,
+            };
+            for twj in from.iter_mut() {
+                preds.extend(self.walk_twj(twj, &scope)?);
+            }
+            targets = if del.tables.is_empty() {
+                // Single-table DELETE: the target is the FROM table.
+                self.seen.iter().take(1).map(|t| ObjectName::from(vec![Ident::new(t.qual.clone())])).collect()
+            } else {
+                del.tables.clone()
+            };
+        }
+        let tables = std::mem::take(&mut self.seen);
+        let multi = del.using.is_some() || !del.tables.is_empty();
+        for t in &targets {
+            if multi {
+                self.mark(t);
+            }
+            let q = last_ident(t).unwrap_or_default();
+            let kind = tables.iter().find(|r| r.qual == q).and_then(|r| r.kind.clone());
+            match kind {
+                Some(TableKind::Tenant { .. } | TableKind::Derived { .. } | TableKind::Shared) => {}
+                Some(TableKind::Root { .. }) => return Err(Refusal::new(Reason::RootInsertDelete, format!("`{t}`"))),
+                Some(TableKind::Global) => return Err(Refusal::new(Reason::GlobalWrite, format!("`{t}`"))),
+                Some(TableKind::Deny) => return Err(Refusal::new(Reason::DenyTable, format!("`{t}`"))),
+                None => {
+                    return Err(Refusal::new(Reason::Unsupported, format!("DELETE target `{t}` is not a table in FROM")));
+                }
+            }
+        }
+        if del.using.is_some() {
+            // The FROM names are only targets; they were not walked.
+            for t in from_tables(&del.from) {
+                if let TableFactor::Table { name, .. } = &t.relation {
+                    let n = name.clone();
+                    self.mark(&n);
+                }
+            }
+        }
+        if !preds.is_empty() {
+            self.changed = true;
+            del.selection = and_all(del.selection.take(), preds);
+        }
+        self.visit_subqueries(del, &scope)
+    }
+}
+
+fn from_tables(f: &FromTable) -> &Vec<TableWithJoins> {
+    match f {
+        FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => v,
+    }
+}
+
+fn assignment_columns(t: &AssignmentTarget) -> impl Iterator<Item = String> + '_ {
+    let names: Vec<&ObjectName> = match t {
+        AssignmentTarget::ColumnName(n) => vec![n],
+        AssignmentTarget::Tuple(ns) => ns.iter().collect(),
+    };
+    names.into_iter().filter_map(last_ident)
+}
+
+fn column_is_sensitive(kind: Option<&TableKind>, col: &str) -> bool {
+    match kind {
+        Some(TableKind::Tenant { column }) => column.eq_ignore_ascii_case(col),
+        Some(TableKind::Derived { foreign_key, .. }) => foreign_key.eq_ignore_ascii_case(col),
+        Some(TableKind::Root { key, protected }) => {
+            key.eq_ignore_ascii_case(col) || protected.iter().any(|p| p == col)
+        }
+        _ => false,
+    }
+}
+
+fn add_to_on(c: &mut JoinConstraint, preds: Vec<Expr>) {
+    if let JoinConstraint::On(e) = c {
+        let existing = std::mem::replace(e, Expr::value(Value::Boolean(true)));
+        if let Some(new) = and_all(Some(existing), preds) {
+            *e = new;
+        }
+    }
+}
+
+/// `t AS a` → `(SELECT * FROM t AS a) AS a`, keeping the name visible outside.
+fn wrap_in_derived(f: &mut TableFactor) -> R<()> {
+    let TableFactor::Table { name, alias, .. } = f else {
+        return Err(Refusal::new(
+            Reason::Unsupported,
+            "outer join with USING or NATURAL over a nested join",
+        ));
+    };
+    let outer = match alias {
+        Some(a) => a.name.clone(),
+        None => match name.0.last() {
+            Some(ObjectNamePart::Identifier(i)) => i.clone(),
+            _ => return Err(Refusal::new(Reason::Unsupported, "table name")),
+        },
+    };
+    let sql = format!("SELECT * FROM ({}) AS {outer}", format_args!("SELECT * FROM {f}"));
+    let stmt = Parser::parse_sql(&MySqlDialect {}, &sql)
+        .map_err(|e| Refusal::new(Reason::Unsupported, format!("internal: {e}")))?;
+    let Some(Statement::Query(q)) = stmt.into_iter().next() else {
+        return Err(Refusal::new(Reason::Unsupported, "internal: wrap"));
+    };
+    let SetExpr::Select(sel) = *q.body else {
+        return Err(Refusal::new(Reason::Unsupported, "internal: wrap"));
+    };
+    let Some(twj) = sel.from.into_iter().next() else {
+        return Err(Refusal::new(Reason::Unsupported, "internal: wrap"));
+    };
+    *f = twj.relation;
+    Ok(())
+}

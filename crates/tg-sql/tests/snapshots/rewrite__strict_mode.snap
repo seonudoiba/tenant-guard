@@ -1,0 +1,15 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run_with(&[\"SELECT * FROM orders WHERE tenant_id = 9\",\n\"SELECT * FROM orders WHERE tenant_id IN (42, 9)\",\n\"SELECT * FROM orders WHERE tenant_id = 42\",\n\"SELECT * FROM customers WHERE org_id = '9'\",],\n&Tenant::One(TenantId::Int(42)), true,)"
+---
+SELECT * FROM orders WHERE tenant_id = 9
+  => REFUSE strict_conflict: condition `tenant_id = 9` names a different tenant
+
+SELECT * FROM orders WHERE tenant_id IN (42, 9)
+  => REFUSE strict_conflict: condition `tenant_id IN (42, 9)` names a different tenant
+
+SELECT * FROM orders WHERE tenant_id = 42
+  => REWRITE SELECT * FROM orders WHERE (tenant_id = 42) AND orders.tenant_id = 42
+
+SELECT * FROM customers WHERE org_id = '9'
+  => REFUSE strict_conflict: condition `org_id = '9'` names a different tenant

@@ -1,0 +1,18 @@
+[package]
+name = "tg-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sqlparser = { version = "0.64.0", features = ["visitor"] }
+tg-policy = { version = "0.0.1", path = "../tg-policy" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+insta = "1.49.0"
+
+[lints]
+workspace = true

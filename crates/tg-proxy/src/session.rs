@@ -1,0 +1,674 @@
+//! One client connection: handshake, tenant binding, the command loop and
+//! result relaying.
+//!
+//! Each client connection owns one backend connection for its whole life, because
+//! transactions, variables and prepared statements belong to the connection.
+
+use std::collections::HashMap;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use tg_observe::{AuditEvent, Counters, now_ms};
+use tg_policy::{Binding, Mode, Tenant, TenantId, TokenError, token};
+use tg_protocol::consts::{UTF8MB4_GENERAL_CI, cap, com, status};
+use tg_protocol::handshake::{BackendLogin, accept_client, connect_backend, finish_accept};
+use tg_protocol::response::{FirstPacket, classify_first, err_packet, ok_packet, status_of, uses_eof};
+use tg_protocol::stmt::{
+    ParamValue, execute_types, parse_execute_params, parse_prepare_ok, set_statement_id, statement_id, with_types,
+};
+use tg_protocol::{Packet, PacketStream, ProtocolError};
+use tg_sql::{Analysis, Context, Outcome, Reason, Refusal, StatementKind, analyze};
+use tokio::net::TcpStream;
+
+use crate::{ProxyError, Shared};
+
+type Io = PacketStream<TcpStream>;
+type R<T> = Result<T, ProxyError>;
+
+/// A tenant id no real tenant has; used to analyze statements before binding.
+const UNBOUND: TenantId = TenantId::Int(i64::MIN);
+
+struct Stmt {
+    backend_id: u32,
+    sql: String,
+    num_params: u16,
+    param_checks: Vec<usize>,
+    types: Vec<(u8, bool)>,
+    long_data: Vec<bool>,
+    /// Raw parameter types from the last execute that sent them.
+    raw_types: Option<Vec<u8>>,
+    /// The backend statement has never received parameter types.
+    needs_types: bool,
+    /// Tenant the statement was rewritten for; a different session tenant means
+    /// it must be prepared again.
+    tenant: Option<Tenant>,
+}
+
+struct Session<'a> {
+    shared: &'a Shared,
+    conn_id: u32,
+    caps: u32,
+    client: Io,
+    backend: Io,
+    binding: Option<Binding>,
+    status: u16,
+    current_db: Option<String>,
+    stmts: HashMap<u32, Stmt>,
+    next_stmt: u32,
+}
+
+/// What to do with a statement.
+enum Plan {
+    /// Forward this SQL.
+    Forward(String),
+    /// Answer the client locally with this packet (OK or ERR).
+    Reply(Vec<u8>),
+}
+
+pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
+    let cfg = &shared.cfg;
+    let mut client = PacketStream::new(stream, cfg.max_packet);
+    let offered = cap::OFFERED & (shared.backend_caps | cap::CONNECT_ATTRS);
+    let accepted = accept_client(&mut client, &cfg.users, conn_id, &shared.server_version, offered).await?;
+
+    let database = accepted.handshake.database.clone().or_else(|| cfg.default_database.clone());
+    if let Some(db) = &database {
+        if cfg.mode.enforces() && !cfg.registry.guards_schema(db) {
+            let msg = format!("tenant-guard: foreign_schema database `{db}` is not guarded");
+            client.write_flush(accepted.next_seq, &err_packet(1044, "42000", &msg)).await?;
+            return Ok(());
+        }
+    }
+
+    let backend_stream = match TcpStream::connect(&cfg.backend_addr).await {
+        Ok(s) => s,
+        Err(source) => {
+            Counters::inc(&shared.counters.backend_errors);
+            let msg = "tenant-guard: backend unavailable";
+            client.write_flush(accepted.next_seq, &err_packet(2003, "HY000", msg)).await?;
+            return Err(ProxyError::Backend { addr: cfg.backend_addr.clone(), source });
+        }
+    };
+    let _ = backend_stream.set_nodelay(true);
+    let mut backend = PacketStream::new(backend_stream, cfg.max_packet);
+    let mut attrs = vec![("_client_name".to_owned(), "tenant-guard".to_owned())];
+    attrs.push(("tg_conn".to_owned(), conn_id.to_string()));
+    let login = BackendLogin {
+        user: &cfg.backend_user,
+        password: &cfg.backend_password,
+        database: database.as_deref(),
+        capabilities: accepted.capabilities,
+        charset: if accepted.handshake.charset == 0 { UTF8MB4_GENERAL_CI } else { accepted.handshake.charset },
+        attrs,
+    };
+    let info = match connect_backend(&mut backend, &login).await {
+        Ok(i) => i,
+        Err(e) => {
+            Counters::inc(&shared.counters.backend_errors);
+            let msg = format!("tenant-guard: backend login failed: {e}");
+            client.write_flush(accepted.next_seq, &err_packet(2003, "HY000", &msg)).await?;
+            return Err(e.into());
+        }
+    };
+    finish_accept(&mut client, accepted.next_seq).await?;
+
+    let mut s = Session {
+        shared,
+        conn_id,
+        // Packet formats must match on both sides.
+        caps: accepted.capabilities & info.capabilities,
+        client,
+        backend,
+        binding: None,
+        status: info.status,
+        current_db: database,
+        stmts: HashMap::new(),
+        next_stmt: 1,
+    };
+    s.command_loop().await
+}
+
+impl Session<'_> {
+    fn mode(&self) -> Mode {
+        self.shared.cfg.mode
+    }
+
+    async fn command_loop(&mut self) -> R<()> {
+        loop {
+            let p = match self.client.read().await {
+                Ok(p) => p,
+                Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            let Some(cmd) = p.first() else { return Ok(()) };
+            match cmd {
+                com::QUIT => {
+                    let _ = self.backend.write_flush(0, &[com::QUIT]).await;
+                    return Ok(());
+                }
+                com::QUERY => self.on_query(p).await?,
+                com::STMT_PREPARE => self.on_prepare(p).await?,
+                com::STMT_EXECUTE => self.on_execute(p).await?,
+                com::STMT_SEND_LONG_DATA => self.on_long_data(p).await?,
+                com::STMT_CLOSE => self.on_close(p).await?,
+                com::STMT_RESET => self.on_stmt_reset(p).await?,
+                com::PING | com::STATISTICS => {
+                    self.forward_simple(&p.payload).await?;
+                }
+                com::FIELD_LIST => {
+                    self.backend.write_flush(0, &p.payload).await?;
+                    self.relay_until_eof().await?;
+                }
+                com::INIT_DB => self.on_init_db(p).await?,
+                com::RESET_CONNECTION => {
+                    self.forward_simple(&p.payload).await?;
+                    self.binding = None;
+                    self.stmts.clear();
+                }
+                com::SET_OPTION => {
+                    // 0 = MYSQL_OPTION_MULTI_STATEMENTS_ON
+                    if p.payload.get(1..3) == Some(&[0, 0]) {
+                        self.reply_err(1, Reason::MultiStatement, "multi-statements are disabled").await?;
+                    } else {
+                        self.forward_simple(&p.payload).await?;
+                    }
+                }
+                _ => {
+                    let msg = format!("tenant-guard: command {cmd:#04x} is not supported");
+                    self.client.write_flush(1, &err_packet(1047, "08S01", &msg)).await?;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ decisions
+
+    fn analyze(&self, sql: &str) -> Analysis {
+        let cfg = &self.shared.cfg;
+        let unbound = Tenant::One(UNBOUND);
+        let tenant = self.binding.as_ref().map(|b| &b.tenant).unwrap_or(&unbound);
+        let ctx = Context { registry: &cfg.registry, tenant, strict: cfg.mode == Mode::Strict };
+        let mut a = analyze(sql, &ctx);
+        if self.binding.is_none() && !matches!(a.outcome, Outcome::Bind { .. } | Outcome::Refuse(_)) {
+            // Before a tenant is bound, only statements that touch no table run.
+            if !a.tables.is_empty() {
+                a.outcome = Outcome::Refuse(Refusal::new(Reason::BadBind, "no tenant is bound to this session"));
+            }
+        }
+        a
+    }
+
+    /// Applies the mode to an analysis and writes the audit line.
+    fn plan(&self, sql: &str, a: &Analysis, command: &str, started: Instant) -> (Plan, Vec<usize>) {
+        let enforce = self.mode().enforces();
+        let counters = &self.shared.counters;
+        let (plan, decision, reason, detail, rewritten, checks) = match &a.outcome {
+            Outcome::Pass => (Plan::Forward(sql.to_owned()), "pass", None, None, None, vec![]),
+            Outcome::Rewrite { sql: new, param_checks } if enforce => {
+                (Plan::Forward(new.clone()), "rewrite", None, None, Some(new.as_str()), param_checks.clone())
+            }
+            Outcome::Rewrite { sql: new, param_checks } => (
+                Plan::Forward(sql.to_owned()),
+                "would_rewrite",
+                None,
+                None,
+                Some(new.as_str()),
+                param_checks.clone(),
+            ),
+            Outcome::Refuse(r) => {
+                if r.reason == Reason::Unparseable {
+                    Counters::inc(&counters.parse_errors);
+                }
+                if enforce {
+                    let (code, state) = r.reason.mysql_error();
+                    let pkt = err_packet(code, state, &r.to_string());
+                    (Plan::Reply(pkt), "refuse", Some(r.reason.code()), Some(r.detail.as_str()), None, vec![])
+                } else {
+                    (Plan::Forward(sql.to_owned()), "would_refuse", Some(r.reason.code()), Some(r.detail.as_str()), None, vec![])
+                }
+            }
+            Outcome::Bind { .. } => unreachable!("binds are handled before planning"),
+        };
+        match decision {
+            "pass" => Counters::inc(&counters.statements_pass),
+            "rewrite" => Counters::inc(&counters.statements_rewrite),
+            "refuse" => Counters::inc(&counters.statements_refuse),
+            "would_rewrite" => Counters::inc(&counters.statements_would_rewrite),
+            _ => Counters::inc(&counters.statements_would_refuse),
+        }
+        let platform = self.binding.as_ref().is_some_and(|b| b.tenant.is_platform());
+        if platform {
+            Counters::inc(&counters.platform_statements);
+        }
+        if decision != "pass" || platform || self.shared.audit.logs_passes() {
+            self.audit(decision, a.kind, command, &a.tables, reason, detail, Some(sql), rewritten, started);
+        }
+        (plan, checks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit(
+        &self,
+        decision: &str,
+        kind: StatementKind,
+        command: &str,
+        tables: &[String],
+        reason: Option<&str>,
+        detail: Option<&str>,
+        sql: Option<&str>,
+        rewritten: Option<&str>,
+        started: Instant,
+    ) {
+        let mode = match self.mode() {
+            Mode::Observe => "observe",
+            Mode::Enforce => "enforce",
+            Mode::Strict => "strict",
+        };
+        self.shared.audit.write(&AuditEvent {
+            v: 1,
+            ts_ms: now_ms(),
+            conn: self.conn_id,
+            tenant: self.binding.as_ref().map(|b| b.tenant.to_string()),
+            actor: self.binding.as_ref().and_then(|b| b.actor.as_deref()),
+            mode,
+            decision,
+            kind: kind.as_str(),
+            command,
+            tables,
+            reason,
+            detail,
+            sql_original: sql,
+            sql_rewritten: rewritten,
+            latency_us: started.elapsed().as_micros() as u64,
+        });
+    }
+
+    async fn reply_err(&mut self, seq: u8, reason: Reason, detail: &str) -> R<()> {
+        let r = Refusal::new(reason, detail);
+        let (code, state) = reason.mysql_error();
+        self.client.write_flush(seq, &err_packet(code, state, &r.to_string())).await?;
+        Ok(())
+    }
+
+    /// `SET @__tenant = '...'`: verify and bind. Never forwarded.
+    async fn on_bind(&mut self, token_text: &str, started: Instant) -> R<()> {
+        let cfg = &self.shared.cfg;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let result = token::verify(&cfg.keys, token_text, cfg.registry.id_type, now)
+            .map_err(|e| match e {
+                TokenError::Expired => Refusal::new(Reason::BadBind, "expired_token"),
+                other => Refusal::new(Reason::BadBind, format!("bad_token: {other}")),
+            })
+            .and_then(|b| self.check_switch(&b).map(|_| b));
+        match result {
+            Ok(b) => {
+                let changed = self.binding.as_ref().map(|old| old.tenant != b.tenant).unwrap_or(true);
+                self.binding = Some(b);
+                if changed {
+                    // Rewritten statements carry the old tenant; prepare them again on use.
+                    for st in self.stmts.values_mut() {
+                        if st.tenant.as_ref() != self.binding.as_ref().map(|b| &b.tenant) {
+                            st.tenant = None;
+                        }
+                    }
+                }
+                self.audit("bind", StatementKind::Set, "query", &[], None, None, None, None, started);
+                self.client.write_flush(1, &ok_packet(0, 0, self.status, 0)).await?;
+            }
+            Err(r) => {
+                Counters::inc(&self.shared.counters.bind_failures);
+                if self.mode().enforces() {
+                    self.audit("bind_failed", StatementKind::Set, "query", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    self.reply_err(1, r.reason, &r.detail).await?;
+                } else {
+                    // Observe mode: keep the application working, record the failure.
+                    self.audit("would_refuse", StatementKind::Set, "query", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    self.client.write_flush(1, &ok_packet(0, 0, self.status, 0)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_switch(&self, new: &Binding) -> Result<(), Refusal> {
+        if let Some(old) = &self.binding {
+            if old.tenant != new.tenant && self.status & status::IN_TRANS != 0 {
+                return Err(Refusal::new(Reason::BadBind, "switch_in_transaction"));
+            }
+        }
+        if !new.tenant.is_platform() {
+            if let Some(db) = &self.current_db {
+                if !self.shared.cfg.registry.guards_schema(db) {
+                    return Err(Refusal::new(Reason::ForeignSchema, format!("current database `{db}` is not guarded")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ commands
+
+    async fn on_query(&mut self, p: Packet) -> R<()> {
+        let started = Instant::now();
+        let sql = String::from_utf8_lossy(&p.payload[1..]).into_owned();
+        let a = self.analyze(&sql);
+        if let Outcome::Bind { token } = &a.outcome {
+            return self.on_bind(token, started).await;
+        }
+        let (plan, _) = self.plan(&sql, &a, "query", started);
+        match plan {
+            Plan::Reply(pkt) => {
+                self.client.write_flush(1, &pkt).await?;
+            }
+            Plan::Forward(text) => {
+                let mut payload = Vec::with_capacity(text.len() + 1);
+                payload.push(com::QUERY);
+                payload.extend_from_slice(text.as_bytes());
+                self.backend.write_flush(0, &payload).await?;
+                let ok = self.relay_result().await?;
+                if ok && a.kind == StatementKind::Use {
+                    self.current_db = use_target(&sql);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_init_db(&mut self, p: Packet) -> R<()> {
+        let db = String::from_utf8_lossy(&p.payload[1..]).into_owned();
+        let tenant_session = self.binding.as_ref().is_none_or(|b| !b.tenant.is_platform());
+        if tenant_session && !self.shared.cfg.registry.guards_schema(&db) && self.mode().enforces() {
+            return self.reply_err(1, Reason::ForeignSchema, &format!("database `{db}` is not guarded")).await;
+        }
+        if self.forward_simple(&p.payload).await? {
+            self.current_db = Some(db);
+        }
+        Ok(())
+    }
+
+    async fn on_prepare(&mut self, p: Packet) -> R<()> {
+        let started = Instant::now();
+        let sql = String::from_utf8_lossy(&p.payload[1..]).into_owned();
+        let a = self.analyze(&sql);
+        if matches!(a.outcome, Outcome::Bind { .. }) {
+            return self.reply_err(1, Reason::BadBind, "bind the tenant with a plain query, not a prepared statement").await;
+        }
+        let (plan, checks) = self.plan(&sql, &a, "prepare", started);
+        let text = match plan {
+            Plan::Reply(pkt) => {
+                self.client.write_flush(1, &pkt).await?;
+                return Ok(());
+            }
+            Plan::Forward(t) => t,
+        };
+        let client_id = self.next_stmt;
+        match self.prepare_backend(&text, Some(client_id)).await? {
+            None => {} // backend refused; its ERR was relayed
+            Some((backend_id, num_params)) => {
+                self.next_stmt = self.next_stmt.wrapping_add(1).max(1);
+                self.stmts.insert(
+                    client_id,
+                    Stmt {
+                        backend_id,
+                        sql,
+                        num_params,
+                        param_checks: checks,
+                        types: Vec::new(),
+                        long_data: vec![false; num_params as usize],
+                        raw_types: None,
+                        needs_types: false,
+                        tenant: self.binding.as_ref().map(|b| b.tenant.clone()),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends COM_STMT_PREPARE. With `relay_as`, the response is relayed to the
+    /// client with the statement id replaced; otherwise it is consumed.
+    async fn prepare_backend(&mut self, sql: &str, relay_as: Option<u32>) -> R<Option<(u32, u16)>> {
+        let mut payload = Vec::with_capacity(sql.len() + 1);
+        payload.push(com::STMT_PREPARE);
+        payload.extend_from_slice(sql.as_bytes());
+        self.backend.write_flush(0, &payload).await?;
+        let mut first = self.backend.read().await?;
+        if first.is_err() {
+            if relay_as.is_some() {
+                self.client.write_flush(first.seq, &first.payload).await?;
+            }
+            return Ok(None);
+        }
+        let ok = parse_prepare_ok(&first.payload)?;
+        if let Some(id) = relay_as {
+            set_statement_id(&mut first.payload, 1, id)?;
+            self.client.write(first.seq, &first.payload).await?;
+        }
+        let eof = uses_eof(self.caps);
+        for (n, _) in [(ok.num_params, "params"), (ok.num_columns, "columns")] {
+            if n == 0 {
+                continue;
+            }
+            let extra = usize::from(eof);
+            for _ in 0..(n as usize + extra) {
+                let p = self.backend.read().await?;
+                if relay_as.is_some() {
+                    self.client.write(p.seq, &p.payload).await?;
+                }
+            }
+        }
+        if relay_as.is_some() {
+            self.client.flush().await?;
+        }
+        Ok(Some((ok.statement_id, ok.num_params)))
+    }
+
+    async fn on_execute(&mut self, mut p: Packet) -> R<()> {
+        let started = Instant::now();
+        let client_id = statement_id(&p.payload, 1)?;
+        let Some(st) = self.stmts.get(&client_id) else {
+            let msg = format!("Unknown prepared statement handler ({client_id}) given to mysqld_stmt_execute");
+            self.client.write_flush(1, &err_packet(1243, "HY000", &msg)).await?;
+            return Ok(());
+        };
+
+        // Prepared for another tenant (or before binding): prepare again.
+        let current = self.binding.as_ref().map(|b| b.tenant.clone());
+        if st.tenant != current {
+            let sql = st.sql.clone();
+            let a = self.analyze(&sql);
+            let (plan, checks) = self.plan(&sql, &a, "reprepare", started);
+            let text = match plan {
+                Plan::Reply(pkt) => {
+                    self.client.write_flush(1, &pkt).await?;
+                    return Ok(());
+                }
+                Plan::Forward(t) => t,
+            };
+            let old_backend = st.backend_id;
+            let Some((backend_id, num_params)) = self.prepare_backend(&text, None).await? else {
+                return self.reply_err(1, Reason::Unsupported, "statement could not be prepared again for the new tenant").await;
+            };
+            let mut close = vec![com::STMT_CLOSE];
+            close.extend_from_slice(&old_backend.to_le_bytes());
+            self.backend.write_flush(0, &close).await?;
+            let st = self.stmts.get_mut(&client_id).expect("present");
+            if num_params != st.num_params {
+                return self.reply_err(1, Reason::Unsupported, "parameter count changed after re-prepare").await;
+            }
+            st.backend_id = backend_id;
+            st.param_checks = checks;
+            st.tenant = current;
+            st.needs_types = true;
+        }
+
+        let st = self.stmts.get_mut(&client_id).expect("present");
+        if !st.param_checks.is_empty() {
+            let checks = st.param_checks.clone();
+            let values = parse_execute_params(&p.payload, st.num_params as usize, &mut st.types, &st.long_data);
+            let tenant = self.binding.as_ref().map(|b| b.tenant.clone());
+            let bad = match (&values, &tenant) {
+                (Err(e), _) => Some(format!("cannot read parameters: {e}")),
+                (Ok(vals), Some(Tenant::One(id))) => checks
+                    .iter()
+                    .find(|&&i| !param_equals(vals.get(i), id))
+                    .map(|i| format!("parameter {} must equal the session's tenant", i + 1)),
+                _ => None,
+            };
+            if let Some(detail) = bad {
+                let tables = Vec::new();
+                if self.mode().enforces() {
+                    self.audit("refuse", StatementKind::Other, "execute", &tables, Some("tenant_mismatch"), Some(&detail), Some(&self.stmts[&client_id].sql), None, started);
+                    Counters::inc(&self.shared.counters.statements_refuse);
+                    return self.reply_err(1, Reason::TenantMismatch, &detail).await;
+                }
+                self.audit("would_refuse", StatementKind::Other, "execute", &tables, Some("tenant_mismatch"), Some(&detail), Some(&self.stmts[&client_id].sql), None, started);
+                Counters::inc(&self.shared.counters.statements_would_refuse);
+            }
+        }
+        let st = self.stmts.get_mut(&client_id).expect("present");
+        let n = st.num_params as usize;
+        if let Some(t) = execute_types(&p.payload, n)? {
+            st.raw_types = Some(t);
+        } else if st.needs_types {
+            match &st.raw_types {
+                Some(t) => p.payload = with_types(&p.payload, n, t)?,
+                None => {
+                    return self.reply_err(1, Reason::Unsupported, "parameter types were never sent").await;
+                }
+            }
+        }
+        st.needs_types = false;
+        set_statement_id(&mut p.payload, 1, st.backend_id)?;
+        st.long_data.iter_mut().for_each(|b| *b = false);
+        self.backend.write_flush(0, &p.payload).await?;
+        self.relay_result().await?;
+        Ok(())
+    }
+
+    async fn on_long_data(&mut self, mut p: Packet) -> R<()> {
+        let client_id = statement_id(&p.payload, 1)?;
+        let param = p.payload.get(5..7).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+        if let Some(st) = self.stmts.get_mut(&client_id) {
+            if let Some(i) = param {
+                if let Some(slot) = st.long_data.get_mut(i) {
+                    *slot = true;
+                }
+            }
+            set_statement_id(&mut p.payload, 1, st.backend_id)?;
+            self.backend.write_flush(0, &p.payload).await?;
+        }
+        // No response for SEND_LONG_DATA.
+        Ok(())
+    }
+
+    async fn on_close(&mut self, mut p: Packet) -> R<()> {
+        let client_id = statement_id(&p.payload, 1)?;
+        if let Some(st) = self.stmts.remove(&client_id) {
+            set_statement_id(&mut p.payload, 1, st.backend_id)?;
+            self.backend.write_flush(0, &p.payload).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_stmt_reset(&mut self, mut p: Packet) -> R<()> {
+        let client_id = statement_id(&p.payload, 1)?;
+        let Some(st) = self.stmts.get_mut(&client_id) else {
+            let msg = format!("Unknown prepared statement handler ({client_id}) given to mysqld_stmt_reset");
+            self.client.write_flush(1, &err_packet(1243, "HY000", &msg)).await?;
+            return Ok(());
+        };
+        st.long_data.iter_mut().for_each(|b| *b = false);
+        set_statement_id(&mut p.payload, 1, st.backend_id)?;
+        self.forward_simple(&p.payload).await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ relaying
+
+    /// Forwards a command whose response is one packet. Returns whether it was OK.
+    async fn forward_simple(&mut self, payload: &[u8]) -> R<bool> {
+        self.backend.write_flush(0, payload).await?;
+        let p = self.backend.read().await?;
+        if let Some(s) = status_of(&p) {
+            self.status = s;
+        }
+        self.client.write_flush(p.seq, &p.payload).await?;
+        Ok(!p.is_err())
+    }
+
+    async fn relay_until_eof(&mut self) -> R<()> {
+        loop {
+            let p = self.backend.read().await?;
+            self.client.write(p.seq, &p.payload).await?;
+            if p.is_err() || p.is_eof() {
+                break;
+            }
+        }
+        self.client.flush().await?;
+        Ok(())
+    }
+
+    /// Relays a COM_QUERY / COM_STMT_EXECUTE response (all result sets).
+    /// Returns false if it ended in an error.
+    async fn relay_result(&mut self) -> R<bool> {
+        let eof = uses_eof(self.caps);
+        let ok = loop {
+            let p = self.backend.read().await?;
+            self.client.write(p.seq, &p.payload).await?;
+            match classify_first(&p)? {
+                FirstPacket::Err => break false,
+                FirstPacket::LocalInfile => {
+                    return Err(ProtocolError::Unsupported("LOCAL INFILE".into()).into());
+                }
+                FirstPacket::Ok => {
+                    self.status = status_of(&p).unwrap_or(self.status);
+                    if self.status & status::MORE_RESULTS_EXISTS == 0 {
+                        break true;
+                    }
+                }
+                FirstPacket::ResultSet(columns) => {
+                    for _ in 0..columns + u64::from(eof) {
+                        let c = self.backend.read().await?;
+                        self.client.write(c.seq, &c.payload).await?;
+                    }
+                    let mut failed = false;
+                    loop {
+                        let r = self.backend.read().await?;
+                        self.client.write(r.seq, &r.payload).await?;
+                        if r.is_err() {
+                            failed = true;
+                            break;
+                        }
+                        if r.is_eof() {
+                            self.status = status_of(&r).unwrap_or(self.status);
+                            break;
+                        }
+                    }
+                    if failed {
+                        break false;
+                    }
+                    if self.status & status::MORE_RESULTS_EXISTS == 0 {
+                        break true;
+                    }
+                }
+            }
+        };
+        self.client.flush().await?;
+        Ok(ok)
+    }
+}
+
+fn param_equals(v: Option<&ParamValue>, id: &TenantId) -> bool {
+    match (v, id) {
+        (Some(ParamValue::Int(n)), TenantId::Int(t)) => n == t,
+        (Some(ParamValue::UInt(n)), TenantId::Int(t)) => i64::try_from(*n).ok() == Some(*t),
+        (Some(ParamValue::Bytes(b)), TenantId::Int(t)) => std::str::from_utf8(b).ok().and_then(|s| s.parse::<i64>().ok()) == Some(*t),
+        (Some(ParamValue::Bytes(b)), TenantId::Str(t)) => b == t.as_bytes(),
+        _ => false,
+    }
+}
+
+fn use_target(sql: &str) -> Option<String> {
+    let rest = sql.trim().get(3..)?.trim().trim_end_matches(';').trim();
+    Some(rest.trim_matches('`').to_owned()).filter(|s| !s.is_empty())
+}

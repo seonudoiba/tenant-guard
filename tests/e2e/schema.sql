@@ -1,0 +1,14 @@
+CREATE DATABASE IF NOT EXISTS app;
+USE app;
+CREATE TABLE tenants (id INT PRIMARY KEY, name VARCHAR(50), plan_id INT, status VARCHAR(10));
+CREATE TABLE customers (id INT PRIMARY KEY, org_id INT NOT NULL, name VARCHAR(50), vip TINYINT DEFAULT 0, KEY(org_id));
+CREATE TABLE orders (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, customer_id INT, total DECIMAL(10,2), paid TINYINT DEFAULT 0, country CHAR(2), KEY(tenant_id));
+CREATE TABLE order_lines (id INT PRIMARY KEY AUTO_INCREMENT, order_id INT NOT NULL, qty INT, KEY(order_id));
+CREATE TABLE invoices (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, order_id INT, amount DECIMAL(10,2));
+CREATE TABLE countries (code CHAR(2) PRIMARY KEY, name VARCHAR(50));
+CREATE TABLE sessions (id VARCHAR(40) PRIMARY KEY, payload TEXT);
+CREATE TABLE platform_users (id INT PRIMARY KEY, email VARCHAR(80));
+INSERT INTO countries VALUES ('NG','Nigeria'),('GH','Ghana'),('KE','Kenya');
+INSERT INTO platform_users VALUES (1,'root@platform');
+CREATE USER IF NOT EXISTS 'tenant_guard'@'%' IDENTIFIED BY 'tg-backend-test';
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.* TO 'tenant_guard'@'%';

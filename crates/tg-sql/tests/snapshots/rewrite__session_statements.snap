@@ -1,0 +1,42 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"SET @__tenant = 'v1.abc.def'\", \"SET @__TENANT = 'v1.abc.def'\",\n\"SET @__tenant = CONCAT('a', 'b')\", \"SET @a = 1, @__tenant = 'x'\",\n\"SET NAMES utf8mb4\", \"SET autocommit = 1\",\n\"SET SESSION sql_mode = 'STRICT_ALL_TABLES'\",\n\"SET @n = (SELECT COUNT(*) FROM orders)\", \"START TRANSACTION\", \"COMMIT\",\n\"ROLLBACK\", \"SHOW VARIABLES LIKE 'max_allowed_packet'\", \"USE app\",])"
+---
+SET @__tenant = 'v1.abc.def'
+  => BIND v1.abc.def
+
+SET @__TENANT = 'v1.abc.def'
+  => BIND v1.abc.def
+
+SET @__tenant = CONCAT('a', 'b')
+  => REFUSE bad_bind: the tenant token must be a string literal
+
+SET @a = 1, @__tenant = 'x'
+  => REFUSE bad_bind: bind the tenant in its own SET statement
+
+SET NAMES utf8mb4
+  => PASS
+
+SET autocommit = 1
+  => PASS
+
+SET SESSION sql_mode = 'STRICT_ALL_TABLES'
+  => PASS
+
+SET @n = (SELECT COUNT(*) FROM orders)
+  => REWRITE SET @n = (SELECT COUNT(*) FROM orders WHERE orders.tenant_id = 42)
+
+START TRANSACTION
+  => PASS
+
+COMMIT
+  => PASS
+
+ROLLBACK
+  => PASS
+
+SHOW VARIABLES LIKE 'max_allowed_packet'
+  => PASS
+
+USE app
+  => PASS

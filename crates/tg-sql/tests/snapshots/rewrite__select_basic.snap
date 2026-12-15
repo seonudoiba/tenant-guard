@@ -1,0 +1,42 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"SELECT * FROM invoices WHERE status = 'unpaid'\",\n\"SELECT * FROM orders\", \"SELECT * FROM orders o WHERE o.id = 7 OR o.id = 8\",\n\"SELECT * FROM app.orders\", \"SELECT * FROM `Orders` AS `O`\",\n\"SELECT name FROM customers\", \"SELECT 1\", \"SELECT 1 FROM DUAL\",\n\"SELECT @@version\", \"SELECT * FROM countries\",\n\"SELECT * FROM sessions WHERE id = 'abc'\", \"SELECT * FROM tenants\",\n\"SELECT * FROM orders WHERE total > 10 ORDER BY id LIMIT 5\",])"
+---
+SELECT * FROM invoices WHERE status = 'unpaid'
+  => REWRITE SELECT * FROM invoices WHERE (status = 'unpaid') AND invoices.tenant_id = 42
+
+SELECT * FROM orders
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42
+
+SELECT * FROM orders o WHERE o.id = 7 OR o.id = 8
+  => REWRITE SELECT * FROM orders o WHERE (o.id = 7 OR o.id = 8) AND o.tenant_id = 42
+
+SELECT * FROM app.orders
+  => REWRITE SELECT * FROM app.orders WHERE app.orders.tenant_id = 42
+
+SELECT * FROM `Orders` AS `O`
+  => REWRITE SELECT * FROM `Orders` AS `O` WHERE `O`.tenant_id = 42
+
+SELECT name FROM customers
+  => REWRITE SELECT name FROM customers WHERE customers.org_id = 42
+
+SELECT 1
+  => PASS
+
+SELECT 1 FROM DUAL
+  => PASS
+
+SELECT @@version
+  => PASS
+
+SELECT * FROM countries
+  => PASS
+
+SELECT * FROM sessions WHERE id = 'abc'
+  => PASS
+
+SELECT * FROM tenants
+  => REWRITE SELECT * FROM tenants WHERE tenants.id = 42
+
+SELECT * FROM orders WHERE total > 10 ORDER BY id LIMIT 5
+  => REWRITE SELECT * FROM orders WHERE (total > 10) AND orders.tenant_id = 42 ORDER BY id LIMIT 5

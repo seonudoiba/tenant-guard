@@ -1,0 +1,30 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id\",\n\"SELECT * FROM orders o, customers c WHERE c.id = o.customer_id\",\n\"SELECT * FROM orders o LEFT JOIN customers c ON c.id = o.customer_id\",\n\"SELECT * FROM orders o RIGHT JOIN customers c ON c.id = o.customer_id\",\n\"SELECT * FROM orders o LEFT JOIN customers c USING (customer_id)\",\n\"SELECT * FROM orders o JOIN countries k ON k.code = o.country\",\n\"SELECT * FROM orders o LEFT JOIN (customers c JOIN invoices i ON i.customer_id = c.id) ON c.id = o.customer_id\",\n\"SELECT * FROM orders o NATURAL JOIN customers\",\n\"SELECT * FROM orders a LEFT JOIN orders b ON b.parent_id = a.id LEFT JOIN orders c ON c.parent_id = b.id\",])"
+---
+SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id
+  => REWRITE SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.tenant_id = 42 AND c.org_id = 42
+
+SELECT * FROM orders o, customers c WHERE c.id = o.customer_id
+  => REWRITE SELECT * FROM orders o, customers c WHERE (c.id = o.customer_id) AND o.tenant_id = 42 AND c.org_id = 42
+
+SELECT * FROM orders o LEFT JOIN customers c ON c.id = o.customer_id
+  => REWRITE SELECT * FROM orders o LEFT JOIN customers c ON (c.id = o.customer_id) AND c.org_id = 42 WHERE o.tenant_id = 42
+
+SELECT * FROM orders o RIGHT JOIN customers c ON c.id = o.customer_id
+  => REWRITE SELECT * FROM orders o RIGHT JOIN customers c ON (c.id = o.customer_id) AND o.tenant_id = 42 WHERE c.org_id = 42
+
+SELECT * FROM orders o LEFT JOIN customers c USING (customer_id)
+  => REWRITE SELECT * FROM orders o LEFT JOIN (SELECT * FROM customers c WHERE c.org_id = 42) AS c USING(customer_id) WHERE o.tenant_id = 42
+
+SELECT * FROM orders o JOIN countries k ON k.code = o.country
+  => REWRITE SELECT * FROM orders o JOIN countries k ON k.code = o.country WHERE o.tenant_id = 42
+
+SELECT * FROM orders o LEFT JOIN (customers c JOIN invoices i ON i.customer_id = c.id) ON c.id = o.customer_id
+  => REWRITE SELECT * FROM orders o LEFT JOIN (customers c JOIN invoices i ON i.customer_id = c.id) ON (c.id = o.customer_id) AND c.org_id = 42 AND i.tenant_id = 42 WHERE o.tenant_id = 42
+
+SELECT * FROM orders o NATURAL JOIN customers
+  => REWRITE SELECT * FROM orders o NATURAL JOIN customers WHERE o.tenant_id = 42 AND customers.org_id = 42
+
+SELECT * FROM orders a LEFT JOIN orders b ON b.parent_id = a.id LEFT JOIN orders c ON c.parent_id = b.id
+  => REWRITE SELECT * FROM orders a LEFT JOIN orders b ON (b.parent_id = a.id) AND b.tenant_id = 42 LEFT JOIN orders c ON (c.parent_id = b.id) AND c.tenant_id = 42 WHERE a.tenant_id = 42

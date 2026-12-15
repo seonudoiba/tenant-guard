@@ -1,0 +1,57 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"INSERT INTO customers (name) VALUES ('Ada')\",\n\"INSERT INTO orders (id, total) VALUES (1, 10), (2, 20)\",\n\"INSERT INTO orders (id, tenant_id) VALUES (1, 42)\",\n\"INSERT INTO orders (id, tenant_id) VALUES (1, 9)\",\n\"INSERT INTO orders (id, tenant_id) VALUES (?, ?)\",\n\"INSERT INTO orders VALUES (1, 42)\",\n\"INSERT INTO orders SET id = 1, total = 5\",\n\"INSERT INTO orders SET id = 1, tenant_id = 9\",\n\"INSERT INTO orders (id, total) SELECT id, total FROM invoices\",\n\"INSERT INTO orders (id, tenant_id) SELECT id, tenant_id FROM invoices\",\n\"INSERT INTO orders (id, total) VALUES (7, 0) ON DUPLICATE KEY UPDATE total = total + 1\",\n\"INSERT INTO orders (id, total) VALUES (7, 0) ON DUPLICATE KEY UPDATE tenant_id = 9\",\n\"REPLACE INTO orders (id, total) VALUES (7, 0)\",\n\"INSERT INTO sessions (id, payload) VALUES ('s1', 'x')\",\n\"INSERT INTO countries (code) VALUES ('NG')\",\n\"INSERT INTO tenants (name) VALUES ('evil')\",\n\"INSERT INTO order_lines (order_id, qty) VALUES (7, 1)\",\n\"INSERT INTO platform_users (name) VALUES ('x')\",])"
+---
+INSERT INTO customers (name) VALUES ('Ada')
+  => REWRITE INSERT INTO customers (name, org_id) VALUES ('Ada', 42)
+
+INSERT INTO orders (id, total) VALUES (1, 10), (2, 20)
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (1, 10, 42), (2, 20, 42)
+
+INSERT INTO orders (id, tenant_id) VALUES (1, 42)
+  => PASS
+
+INSERT INTO orders (id, tenant_id) VALUES (1, 9)
+  => REFUSE tenant_mismatch: `tenant_id` must equal the session's tenant
+
+INSERT INTO orders (id, tenant_id) VALUES (?, ?)
+  => REWRITE INSERT INTO orders (id, tenant_id) VALUES (?, ?)  -- check params [1]
+
+INSERT INTO orders VALUES (1, 42)
+  => REFUSE insert_without_columns: INSERT into a tenant table needs an explicit column list
+
+INSERT INTO orders SET id = 1, total = 5
+  => REWRITE INSERT INTO orders SET id = 1, total = 5, tenant_id = 42
+
+INSERT INTO orders SET id = 1, tenant_id = 9
+  => REFUSE tenant_mismatch: `tenant_id` must equal the session's tenant
+
+INSERT INTO orders (id, total) SELECT id, total FROM invoices
+  => REWRITE INSERT INTO orders (id, total, tenant_id) SELECT id, total, 42 FROM invoices WHERE invoices.tenant_id = 42
+
+INSERT INTO orders (id, tenant_id) SELECT id, tenant_id FROM invoices
+  => REFUSE tenant_mismatch: `tenant_id` must equal the session's tenant
+
+INSERT INTO orders (id, total) VALUES (7, 0) ON DUPLICATE KEY UPDATE total = total + 1
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (7, 0, 42) ON DUPLICATE KEY UPDATE total = IF(orders.tenant_id = 42, total + 1, total)
+
+INSERT INTO orders (id, total) VALUES (7, 0) ON DUPLICATE KEY UPDATE tenant_id = 9
+  => REFUSE tenant_mismatch: ON DUPLICATE KEY UPDATE may not change `tenant_id`
+
+REPLACE INTO orders (id, total) VALUES (7, 0)
+  => REFUSE replace_into_tenant: REPLACE can delete another tenant's row on a key conflict; use INSERT ... ON DUPLICATE KEY UPDATE
+
+INSERT INTO sessions (id, payload) VALUES ('s1', 'x')
+  => PASS
+
+INSERT INTO countries (code) VALUES ('NG')
+  => REFUSE global_write: `countries`
+
+INSERT INTO tenants (name) VALUES ('evil')
+  => REFUSE root_insert_delete: `tenants`
+
+INSERT INTO order_lines (order_id, qty) VALUES (7, 1)
+  => REFUSE derived_write: inserting into derived table `order_lines` is not supported yet
+
+INSERT INTO platform_users (name) VALUES ('x')
+  => REFUSE deny_table: `platform_users`

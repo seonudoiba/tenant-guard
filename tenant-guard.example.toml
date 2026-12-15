@@ -1,0 +1,60 @@
+# tenant-guard example configuration.
+# Copy to tenant-guard.toml and adjust. Relative paths are relative to this file.
+
+[listen]
+addr = "127.0.0.1:3307"          # applications connect here
+admin_addr = "127.0.0.1:9307"    # GET /healthz, GET /metrics
+
+[backend]
+addr = "127.0.0.1:3306"
+user = "tenant_guard"            # the proxy's own database user (DML rights only)
+password_file = "secrets/backend.pass"
+# password_env = "TG_BACKEND_PASSWORD"
+database = "app"                 # used when the client names no database
+
+# Users the application logs in to the proxy with (mysql_native_password).
+# password_hash is MySQL's native form: `*` and 40 hex digits.
+[[frontend.users]]
+name = "app"
+password_hash = "*0000000000000000000000000000000000000000"
+
+[token]
+secret_file = "secrets/token.key"              # at least 32 bytes
+# previous_secret_file = "secrets/token.old.key"   # during key rotation
+platform_secret_file = "secrets/platform.key"  # signs * and *:ro tokens
+
+[policy]
+mode = "observe"                 # observe | enforce | strict
+
+[audit]
+path = "-"                       # a file path, or - for standard output
+log_passes = false
+
+[limits]
+max_packet_mb = 64
+
+[tenancy]
+default_column = "tenant_id"
+id_type = "int"                  # int | string
+databases = ["app"]
+
+[tables]
+tenant = ["customers", "orders", "invoices"]
+global = ["countries", "currencies", "plans", "migrations"]
+shared = ["sessions", "jobs", "cache"]
+deny = ["platform_users"]
+views_as_tenant = []
+
+[tables.column_overrides]
+# legacy_contacts = "org_id"
+
+[tables.root]
+table = "tenants"
+key = "id"
+protected_columns = ["plan_id", "status"]
+
+[[tables.derived]]
+table = "order_lines"
+parent = "orders"
+foreign_key = "order_id"
+parent_key = "id"

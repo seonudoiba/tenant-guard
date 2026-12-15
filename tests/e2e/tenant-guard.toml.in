@@ -1,0 +1,45 @@
+[listen]
+addr = "127.0.0.1:33307"
+admin_addr = "127.0.0.1:39307"
+
+[backend]
+addr = "127.0.0.1:33306"
+user = "tenant_guard"
+password_file = "secrets/backend.pass"
+database = "app"
+
+[[frontend.users]]
+name = "app"
+password_hash = "@HASH@"
+
+[token]
+secret_file = "secrets/token.key"
+platform_secret_file = "secrets/platform.key"
+
+[policy]
+mode = "enforce"
+
+[audit]
+path = "audit.jsonl"
+
+[tenancy]
+default_column = "tenant_id"
+databases = ["app"]
+
+[tables]
+tenant = ["orders", "customers", "invoices"]
+global = ["countries"]
+shared = ["sessions"]
+deny = ["platform_users"]
+
+[tables.column_overrides]
+customers = "org_id"
+
+[tables.root]
+table = "tenants"
+protected_columns = ["plan_id", "status"]
+
+[[tables.derived]]
+table = "order_lines"
+parent = "orders"
+foreign_key = "order_id"

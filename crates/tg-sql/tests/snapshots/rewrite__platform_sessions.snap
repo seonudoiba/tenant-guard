@@ -1,0 +1,31 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: out
+---
+## *
+
+SELECT * FROM orders
+  => PASS
+
+SELECT * FROM platform_users
+  => PASS
+
+UPDATE orders SET paid = 1
+  => PASS
+
+DROP TABLE orders
+  => PASS
+
+## *:ro
+
+SELECT * FROM orders
+  => PASS
+
+SELECT * FROM platform_users
+  => PASS
+
+UPDATE orders SET paid = 1
+  => REFUSE readonly_platform: read-only platform session cannot write
+
+DROP TABLE orders
+  => REFUSE readonly_platform: read-only platform session cannot write

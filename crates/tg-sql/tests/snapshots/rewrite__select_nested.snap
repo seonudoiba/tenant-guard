@@ -1,0 +1,33 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"SELECT * FROM orders WHERE customer_id IN (SELECT id FROM customers WHERE vip = 1)\",\n\"SELECT * FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)\",\n\"SELECT (SELECT COUNT(*) FROM orders) AS n\",\n\"SELECT * FROM (SELECT * FROM orders) AS t\",\n\"WITH recent AS (SELECT * FROM orders WHERE created > '2026-01-01') SELECT * FROM recent\",\n\"WITH a AS (SELECT * FROM orders), b AS (SELECT * FROM a) SELECT * FROM b\",\n\"WITH RECURSIVE tree AS (SELECT id, parent_id FROM orders WHERE parent_id IS NULL UNION ALL SELECT o.id, o.parent_id FROM orders o JOIN tree t ON o.parent_id = t.id) SELECT * FROM tree\",\n\"WITH orders AS (SELECT 1) SELECT * FROM orders\",\n\"SELECT id FROM orders UNION SELECT id FROM invoices\",\n\"SELECT * FROM orders ORDER BY (SELECT MAX(id) FROM invoices)\",])"
+---
+SELECT * FROM orders WHERE customer_id IN (SELECT id FROM customers WHERE vip = 1)
+  => REWRITE SELECT * FROM orders WHERE (customer_id IN (SELECT id FROM customers WHERE (vip = 1) AND customers.org_id = 42)) AND orders.tenant_id = 42
+
+SELECT * FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)
+  => REWRITE SELECT * FROM customers c WHERE (EXISTS (SELECT 1 FROM orders o WHERE (o.customer_id = c.id) AND o.tenant_id = 42)) AND c.org_id = 42
+
+SELECT (SELECT COUNT(*) FROM orders) AS n
+  => REWRITE SELECT (SELECT COUNT(*) FROM orders WHERE orders.tenant_id = 42) AS n
+
+SELECT * FROM (SELECT * FROM orders) AS t
+  => REWRITE SELECT * FROM (SELECT * FROM orders WHERE orders.tenant_id = 42) AS t
+
+WITH recent AS (SELECT * FROM orders WHERE created > '2026-01-01') SELECT * FROM recent
+  => REWRITE WITH recent AS (SELECT * FROM orders WHERE (created > '2026-01-01') AND orders.tenant_id = 42) SELECT * FROM recent
+
+WITH a AS (SELECT * FROM orders), b AS (SELECT * FROM a) SELECT * FROM b
+  => REWRITE WITH a AS (SELECT * FROM orders WHERE orders.tenant_id = 42), b AS (SELECT * FROM a) SELECT * FROM b
+
+WITH RECURSIVE tree AS (SELECT id, parent_id FROM orders WHERE parent_id IS NULL UNION ALL SELECT o.id, o.parent_id FROM orders o JOIN tree t ON o.parent_id = t.id) SELECT * FROM tree
+  => REWRITE WITH RECURSIVE tree AS (SELECT id, parent_id FROM orders WHERE (parent_id IS NULL) AND orders.tenant_id = 42 UNION ALL SELECT o.id, o.parent_id FROM orders o JOIN tree t ON o.parent_id = t.id WHERE o.tenant_id = 42) SELECT * FROM tree
+
+WITH orders AS (SELECT 1) SELECT * FROM orders
+  => REFUSE cte_shadows_table: CTE `orders` has the same name as a registered table
+
+SELECT id FROM orders UNION SELECT id FROM invoices
+  => REWRITE SELECT id FROM orders WHERE orders.tenant_id = 42 UNION SELECT id FROM invoices WHERE invoices.tenant_id = 42
+
+SELECT * FROM orders ORDER BY (SELECT MAX(id) FROM invoices)
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42 ORDER BY (SELECT MAX(id) FROM invoices WHERE invoices.tenant_id = 42)

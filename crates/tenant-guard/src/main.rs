@@ -1,0 +1,155 @@
+//! tenant-guard: row-level tenant isolation for MySQL and MariaDB.
+
+mod admin;
+mod config;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, bail};
+use clap::{Parser, Subcommand};
+use tg_observe::AuditLog;
+use tg_policy::{Tenant, TenantId, registry::IdType, token};
+use tg_proxy::{ProxyConfig, Shared, Users};
+use tokio::net::TcpListener;
+use tracing::info;
+
+use crate::config::Config;
+
+#[derive(Parser)]
+#[command(name = "tenant-guard", version, about = "Row-level tenant isolation proxy for MySQL")]
+struct Cli {
+    /// Path to tenant-guard.toml
+    #[arg(short, long, global = true, default_value = "tenant-guard.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the proxy.
+    Run,
+    /// Load and validate the configuration, then exit.
+    CheckConfig,
+    /// Signed tenant tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Sign a token (for tests, cron jobs and scripts).
+    Sign {
+        /// Tenant id, `*` (all tenants) or `*:ro` (all tenants, read only).
+        #[arg(long)]
+        tenant: String,
+        /// Who acts, written to the audit log (e.g. `admin:17`).
+        #[arg(long)]
+        actor: Option<String>,
+        /// Lifetime in seconds.
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+    },
+    /// Verify a token and print what it binds.
+    Verify { token: String },
+}
+
+fn base_dir(config: &Path) -> PathBuf {
+    config.parent().map(Path::to_owned).unwrap_or_default()
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = Config::load(&cli.config)?;
+    let base = base_dir(&cli.config);
+
+    match cli.command {
+        Command::CheckConfig => {
+            let reg = cfg.registry()?;
+            cfg.keys(&base)?;
+            cfg.users()?;
+            cfg.backend_password(&base)?;
+            println!("configuration OK (mode: {:?}, id type: {:?})", cfg.policy.mode, reg.id_type);
+            Ok(())
+        }
+        Command::Token { command } => {
+            let keys = cfg.keys(&base)?;
+            let id_type = cfg.registry()?.id_type;
+            match command {
+                TokenCommand::Sign { tenant, actor, ttl } => {
+                    let t = match tenant.as_str() {
+                        "*" => Tenant::All,
+                        "*:ro" => Tenant::AllReadOnly,
+                        s => match id_type {
+                            IdType::Int => Tenant::One(TenantId::Int(s.parse().context("tenant id must be an integer")?)),
+                            IdType::String => Tenant::One(TenantId::Str(s.to_owned())),
+                        },
+                    };
+                    println!("{}", token::sign(&keys, &t, actor.as_deref(), now() + ttl, None)?);
+                    Ok(())
+                }
+                TokenCommand::Verify { token: t } => {
+                    let b = token::verify(&keys, &t, id_type, now())?;
+                    println!("tenant: {}\nactor: {}\nexpires: {}", b.tenant, b.actor.as_deref().unwrap_or("-"), b.expiry);
+                    Ok(())
+                }
+            }
+        }
+        Command::Run => run(cfg, &base).await,
+    }
+}
+
+async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
+    let registry = cfg.registry()?;
+    let keys = cfg.keys(base)?;
+    let users = cfg.users()?;
+    let backend_password = cfg.backend_password(base)?;
+    let audit = match cfg.audit.path.as_str() {
+        "-" => AuditLog::stdout(cfg.audit.log_passes),
+        p => AuditLog::file(&base.join(p), cfg.audit.log_passes).with_context(|| format!("opening audit log {p}"))?,
+    };
+    if cfg.limits.max_packet_mb == 0 {
+        bail!("limits.max_packet_mb must be at least 1");
+    }
+    let proxy_cfg = ProxyConfig {
+        backend_addr: cfg.backend.addr.clone(),
+        backend_user: cfg.backend.user.clone(),
+        backend_password,
+        default_database: cfg.backend.database.clone(),
+        mode: cfg.policy.mode,
+        registry,
+        keys,
+        users: Users(users),
+        max_packet: cfg.limits.max_packet_mb << 20,
+    };
+    let shared = Arc::new(Shared::new(proxy_cfg, audit).await?);
+
+    let listener = TcpListener::bind(&cfg.listen.addr).await.with_context(|| format!("binding {}", cfg.listen.addr))?;
+    let admin = TcpListener::bind(&cfg.listen.admin_addr)
+        .await
+        .with_context(|| format!("binding {}", cfg.listen.admin_addr))?;
+    info!(listen = %cfg.listen.addr, admin = %cfg.listen.admin_addr, mode = ?cfg.policy.mode, "tenant-guard started");
+
+    tokio::spawn(admin::serve(admin, shared.clone()));
+    tokio::select! {
+        r = tg_proxy::serve(listener, shared) => r.context("listener failed")?,
+        _ = tokio::signal::ctrl_c() => info!("shutting down"),
+    }
+    Ok(())
+}

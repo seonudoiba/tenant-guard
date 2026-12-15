@@ -1,0 +1,66 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"UPDATE orders SET paid = 1 WHERE id = 7\", \"UPDATE orders SET paid = 1\",\n\"UPDATE orders SET tenant_id = 9 WHERE id = 7\",\n\"UPDATE orders SET tenant_id = 42 WHERE id = 7\",\n\"UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.paid = 1 WHERE c.vip = 1\",\n\"UPDATE orders o JOIN countries k ON k.code = o.country SET k.name = 'x'\",\n\"UPDATE orders o JOIN customers c ON c.id = o.customer_id SET paid = 1\",\n\"UPDATE tenants SET name = 'New name'\", \"UPDATE tenants SET plan_id = 1\",\n\"UPDATE countries SET name = 'x'\",\n\"UPDATE order_lines SET qty = 2 WHERE id = 3\",\n\"UPDATE order_lines SET order_id = 99 WHERE id = 3\",\n\"UPDATE orders SET total = (SELECT SUM(amount) FROM invoices WHERE invoices.order_id = orders.id)\",\n\"DELETE FROM orders WHERE id = ?\", \"DELETE FROM orders\",\n\"DELETE o FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.vip = 0\",\n\"DELETE FROM o USING orders o JOIN customers c ON c.id = o.customer_id\",\n\"DELETE FROM tenants WHERE id = 42\", \"DELETE FROM countries\",\n\"DELETE FROM sessions WHERE id = 'x'\",\n\"DELETE FROM order_lines WHERE qty = 0\",])"
+---
+UPDATE orders SET paid = 1 WHERE id = 7
+  => REWRITE UPDATE orders SET paid = 1 WHERE (id = 7) AND orders.tenant_id = 42
+
+UPDATE orders SET paid = 1
+  => REWRITE UPDATE orders SET paid = 1 WHERE orders.tenant_id = 42
+
+UPDATE orders SET tenant_id = 9 WHERE id = 7
+  => REFUSE tenant_mismatch: `tenant_id` must equal the session's tenant
+
+UPDATE orders SET tenant_id = 42 WHERE id = 7
+  => REWRITE UPDATE orders SET tenant_id = 42 WHERE (id = 7) AND orders.tenant_id = 42
+
+UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.paid = 1 WHERE c.vip = 1
+  => REWRITE UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.paid = 1 WHERE (c.vip = 1) AND o.tenant_id = 42 AND c.org_id = 42
+
+UPDATE orders o JOIN countries k ON k.code = o.country SET k.name = 'x'
+  => REFUSE global_write: column `name`
+
+UPDATE orders o JOIN customers c ON c.id = o.customer_id SET paid = 1
+  => REWRITE UPDATE orders o JOIN customers c ON c.id = o.customer_id SET paid = 1 WHERE o.tenant_id = 42 AND c.org_id = 42
+
+UPDATE tenants SET name = 'New name'
+  => REWRITE UPDATE tenants SET name = 'New name' WHERE tenants.id = 42
+
+UPDATE tenants SET plan_id = 1
+  => REFUSE root_protected_column: `plan_id`
+
+UPDATE countries SET name = 'x'
+  => REFUSE global_write: column `name`
+
+UPDATE order_lines SET qty = 2 WHERE id = 3
+  => REWRITE UPDATE order_lines SET qty = 2 WHERE (id = 3) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)
+
+UPDATE order_lines SET order_id = 99 WHERE id = 3
+  => REFUSE derived_write: changing `order_id` of a derived table is not supported yet
+
+UPDATE orders SET total = (SELECT SUM(amount) FROM invoices WHERE invoices.order_id = orders.id)
+  => REWRITE UPDATE orders SET total = (SELECT SUM(amount) FROM invoices WHERE (invoices.order_id = orders.id) AND invoices.tenant_id = 42) WHERE orders.tenant_id = 42
+
+DELETE FROM orders WHERE id = ?
+  => REWRITE DELETE FROM orders WHERE (id = ?) AND orders.tenant_id = 42
+
+DELETE FROM orders
+  => REWRITE DELETE FROM orders WHERE orders.tenant_id = 42
+
+DELETE o FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.vip = 0
+  => REWRITE DELETE o FROM orders o JOIN customers c ON c.id = o.customer_id WHERE (c.vip = 0) AND o.tenant_id = 42 AND c.org_id = 42
+
+DELETE FROM o USING orders o JOIN customers c ON c.id = o.customer_id
+  => REWRITE DELETE FROM o USING orders o JOIN customers c ON c.id = o.customer_id WHERE o.tenant_id = 42 AND c.org_id = 42
+
+DELETE FROM tenants WHERE id = 42
+  => REFUSE root_insert_delete: `tenants`
+
+DELETE FROM countries
+  => REFUSE global_write: `countries`
+
+DELETE FROM sessions WHERE id = 'x'
+  => PASS
+
+DELETE FROM order_lines WHERE qty = 0
+  => REWRITE DELETE FROM order_lines WHERE (qty = 0) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)

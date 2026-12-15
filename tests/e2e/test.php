@@ -1,0 +1,118 @@
+<?php
+// End-to-end test of tenant-guard with a real MySQL and PHP mysqli.
+// Usage: php test.php <token tenant 1> <token tenant 2> <token *:ro> <token *>
+mysqli_report(MYSQLI_REPORT_OFF);
+[$_, $t1, $t2, $tro, $tall] = $argv;
+
+$pass = 0; $fail = 0;
+function check(string $name, bool $ok, string $info = ''): void {
+    global $pass, $fail;
+    if ($ok) { $pass++; echo "PASS  $name\n"; }
+    else { $fail++; echo "FAIL  $name  $info\n"; }
+}
+function connect(): mysqli {
+    $db = mysqli_init();
+    if (!$db->real_connect('127.0.0.1', 'app', 'app-test-pw', 'app', 33307)) {
+        echo "connect failed: " . mysqli_connect_error() . "\n"; exit(1);
+    }
+    return $db;
+}
+function rows(mysqli $db, string $sql): ?array {
+    $r = $db->query($sql);
+    if ($r === false) return null;
+    if ($r === true) return [];
+    return $r->fetch_all(MYSQLI_ASSOC);
+}
+function col(?array $rows, string $c): array { return array_map(fn($r) => $r[$c], $rows ?? []); }
+function bind(mysqli $db, string $token): bool { return $db->query("SET @__tenant = '$token'") === true; }
+
+$db = connect();
+check('connects and logs in through the proxy', true);
+check('SELECT @@version works before binding', rows($db, 'SELECT @@version AS v') !== null);
+$r = $db->query('SELECT * FROM orders');
+check('tables are refused before a tenant is bound', $r === false && str_contains($db->error, 'no tenant'), $db->error);
+
+check('binds tenant 1', bind($db, $t1), $db->error);
+check('SELECT sees only tenant 1 orders', col(rows($db, 'SELECT id FROM orders ORDER BY id'), 'id') == ['100', '101']);
+check('WHERE that ignores tenant still filtered', col(rows($db, 'SELECT id FROM orders WHERE id = 200 OR id = 300'), 'id') == []);
+check('JOIN filtered on both tables',
+    col(rows($db, 'SELECT c.name FROM orders o JOIN customers c ON c.id = o.customer_id ORDER BY c.name'), 'name') == ['Ada', 'Ben']);
+$lj = rows($db, 'SELECT c.id, o.id AS oid FROM customers c LEFT JOIN orders o ON o.customer_id = c.id ORDER BY c.id');
+check('LEFT JOIN keeps its meaning', count($lj) == 2 && col($lj, 'oid') == ['100', '101'], json_encode($lj));
+check('subquery filtered', col(rows($db, 'SELECT id FROM orders WHERE customer_id IN (SELECT id FROM customers WHERE vip = 1)'), 'id') == ['100']);
+check('derived table (order_lines via orders)', count(rows($db, 'SELECT * FROM order_lines') ?? []) == 3);
+check('root table shows only own tenant', col(rows($db, 'SELECT name FROM tenants'), 'name') == ['Alpha']);
+check('global table readable', count(rows($db, 'SELECT * FROM countries') ?? []) == 3);
+check('COUNT(*) over all orders is tenant-only', col(rows($db, 'SELECT COUNT(*) AS n FROM orders'), 'n') == ['2']);
+
+// Writes
+check('INSERT gets tenant column injected', $db->query("INSERT INTO customers (id, name) VALUES (12, 'Eve')") === true, $db->error);
+$db->query('UPDATE orders SET paid = 1');
+check('UPDATE without WHERE touches only own rows', $db->affected_rows == 2, (string)$db->affected_rows);
+$db->query('DELETE FROM orders WHERE id = 200');
+check("DELETE of another tenant's row affects nothing", $db->affected_rows == 0);
+$r = $db->query('UPDATE orders SET tenant_id = 2 WHERE id = 100');
+check('moving a row to another tenant is refused', $r === false && $db->errno == 1105, "$db->errno $db->error");
+$r = $db->query("INSERT INTO orders (id, total) VALUES (200, 0) ON DUPLICATE KEY UPDATE total = 0");
+check('ON DUPLICATE KEY UPDATE runs', $r === true, $db->error);
+$r = $db->query("REPLACE INTO orders (id, total) VALUES (200, 0)");
+check('REPLACE into tenant table refused', $r === false);
+$r = $db->query("UPDATE tenants SET plan_id = 9");
+check('root protected column refused', $r === false && $db->errno == 1142, "$db->errno $db->error");
+check('root own row updatable', $db->query("UPDATE tenants SET name = 'Alpha Ltd'") === true && $db->affected_rows == 1);
+$r = $db->query('SELECT * FROM platform_users');
+check('deny table refused with 1142', $r === false && $db->errno == 1142, "$db->errno $db->error");
+$r = $db->query('DROP TABLE orders');
+check('DDL refused with 1227', $r === false && $db->errno == 1227, "$db->errno $db->error");
+$r = $db->query('SELECT * FROM unknown_t');
+check('unknown table refused', $r === false);
+check('multi-statements refused', $db->multi_query('SELECT 1; SELECT 2') === false);
+while ($db->more_results()) { $db->next_result(); }
+check('shared table writable', $db->query("INSERT INTO sessions VALUES ('s1', 'x')") === true, $db->error);
+
+// Prepared statements
+$st = $db->prepare('SELECT id FROM orders WHERE id = ?');
+check('prepare works', $st !== false, $db->error);
+$id = 200; $st->bind_param('i', $id); $st->execute(); $res = $st->get_result()->fetch_all();
+check("prepared SELECT cannot reach another tenant's row", $res == []);
+$id = 100; $st->execute(); $res = $st->get_result()->fetch_all();
+check('prepared SELECT finds own row', $res == [[100]]);
+
+$ins = $db->prepare('INSERT INTO orders (id, tenant_id, total) VALUES (?, ?, ?)');
+$oid = 500; $tid = 2; $tot = 1.0; $ins->bind_param('iid', $oid, $tid, $tot);
+check('prepared INSERT with another tenant id refused', $ins->execute() === false, $ins->error);
+$tid = 1;
+check('prepared INSERT with own tenant id works', $ins->execute() === true, $ins->error);
+
+// Tenant switch
+check('switch to tenant 2 outside a transaction', bind($db, $t2), $db->error);
+$id = 200; $okx = $st->execute(); $res = $okx ? $st->get_result()->fetch_all() : $st->error;
+check('earlier prepared statement now runs for tenant 2', $res == [[200]], json_encode($res));
+$id = 100; $st->execute(); $res = $st->get_result()->fetch_all();
+check("...and no longer sees tenant 1's row", $res == []);
+check('tenant 2 sees its order', col(rows($db, 'SELECT id FROM orders'), 'id') == ['200']);
+$db->begin_transaction();
+$db->query('SELECT 1 FROM orders');
+check('switching inside a transaction is refused', !bind($db, $t1));
+$db->rollback();
+check('a forged token is refused', !bind($db, substr($t1, 0, -4) . 'AAAA'));
+$db->close();
+
+// Platform sessions
+$p = connect();
+check('bind *:ro', bind($p, $tro), $p->error);
+check('*:ro reads all tenants', col(rows($p, 'SELECT COUNT(*) AS n FROM orders'), 'n') == ['5']);
+check('*:ro cannot write', $p->query('UPDATE orders SET paid = 0') === false);
+$p->close();
+
+$a = connect();
+check('bind *', bind($a, $tall), $a->error);
+$row = rows($a, 'SELECT total, tenant_id FROM orders WHERE id = 200')[0] ?? [];
+check("ODKU from tenant 1 left tenant 2's row 200 unchanged", ($row['total'] ?? '') == '99.00', json_encode($row));
+check('injected INSERT stored tenant 1', col(rows($a, 'SELECT org_id FROM customers WHERE id = 12'), 'org_id') == ['1']);
+check('prepared INSERT stored tenant 1', col(rows($a, 'SELECT tenant_id FROM orders WHERE id = 500'), 'tenant_id') == ['1']);
+check("tenant 2's order 200 was not deleted", count(rows($a, 'SELECT id FROM orders WHERE id = 200') ?? []) == 1);
+$a->close();
+
+echo "\n$pass passed, $fail failed\n";
+exit($fail ? 1 : 0);

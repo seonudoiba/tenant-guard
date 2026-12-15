@@ -1,0 +1,12 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"SELECT * FROM order_lines WHERE qty > 1\", \"SELECT * FROM line_notes n\",\n\"SELECT * FROM orders o JOIN order_lines l ON l.order_id = o.id\",])"
+---
+SELECT * FROM order_lines WHERE qty > 1
+  => REWRITE SELECT * FROM order_lines WHERE (qty > 1) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)
+
+SELECT * FROM line_notes n
+  => REWRITE SELECT * FROM line_notes n WHERE EXISTS (SELECT 1 FROM order_lines AS __tg_p1 WHERE (__tg_p1.id = n.line_id) AND EXISTS (SELECT 1 FROM orders AS __tg_p2 WHERE (__tg_p2.id = __tg_p1.order_id) AND __tg_p2.tenant_id = 42))
+
+SELECT * FROM orders o JOIN order_lines l ON l.order_id = o.id
+  => REWRITE SELECT * FROM orders o JOIN order_lines l ON l.order_id = o.id WHERE o.tenant_id = 42 AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = l.order_id) AND __tg_p1.tenant_id = 42)
