@@ -2,11 +2,20 @@
 addr = "127.0.0.1:33307"
 admin_addr = "127.0.0.1:39307"
 
+[listen.tls]
+cert = "secrets/proxy-cert.pem"
+key = "secrets/proxy-key.pem"
+required = false
+
 [backend]
 addr = "127.0.0.1:33306"
 user = "tenant_guard"
 password_file = "secrets/backend.pass"
 database = "app"
+
+[backend.tls]
+mode = "verify_ca"
+ca = "secrets/mysql-ca.pem"
 
 [[frontend.users]]
 name = "app"

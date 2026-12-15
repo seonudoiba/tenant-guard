@@ -1,8 +1,9 @@
 <?php
 // End-to-end test of tenant-guard with a real MySQL and PHP mysqli.
-// Usage: php test.php <token tenant 1> <token tenant 2> <token *:ro> <token *>
+// Usage: php test.php <token tenant 1> <token tenant 2> <token *:ro> <token *> <proxy CA> <other CA>
+// Every connection uses TLS and checks the proxy's certificate against <proxy CA>.
 mysqli_report(MYSQLI_REPORT_OFF);
-[$_, $t1, $t2, $tro, $tall] = $argv;
+[$_, $t1, $t2, $tro, $tall, $ca, $otherCa] = $argv;
 
 $pass = 0; $fail = 0;
 function check(string $name, bool $ok, string $info = ''): void {
@@ -10,11 +11,25 @@ function check(string $name, bool $ok, string $info = ''): void {
     if ($ok) { $pass++; echo "PASS  $name\n"; }
     else { $fail++; echo "FAIL  $name  $info\n"; }
 }
-function connect(): mysqli {
+/** A connection, or null and the error in $err. $ca = null means plain text. */
+function try_connect(?string $ca, int $port = 33307, ?string &$err = null): ?mysqli {
     $db = mysqli_init();
-    if (!$db->real_connect('127.0.0.1', 'app', 'app-test-pw', 'app', 33307)) {
-        echo "connect failed: " . mysqli_connect_error() . "\n"; exit(1);
+    $flags = 0;
+    if ($ca !== null) {
+        $db->ssl_set(null, null, $ca, null, null);
+        $db->options(MYSQLI_OPT_SSL_VERIFY_SERVER_CERT, true);
+        $flags = MYSQLI_CLIENT_SSL;
     }
+    if (!@$db->real_connect('127.0.0.1', 'app', 'app-test-pw', 'app', $port, null, $flags)) {
+        $err = mysqli_connect_errno() . ' ' . mysqli_connect_error();
+        return null;
+    }
+    return $db;
+}
+function connect(): mysqli {
+    global $ca;
+    $db = try_connect($ca, 33307, $err);
+    if ($db === null) { echo "connect failed: $err\n"; exit(1); }
     return $db;
 }
 function rows(mysqli $db, string $sql): ?array {
@@ -27,7 +42,19 @@ function col(?array $rows, string $c): array { return array_map(fn($r) => $r[$c]
 function bind(mysqli $db, string $token): bool { return $db->query("SET @__tenant = '$token'") === true; }
 
 $db = connect();
-check('connects and logs in through the proxy', true);
+check('connects over TLS, proxy certificate verified', true);
+$ssl = rows($db, "SHOW SESSION STATUS LIKE 'Ssl_version'");
+check('proxy reaches MySQL over TLS (verify_ca)', str_starts_with($ssl[0]['Value'] ?? '', 'TLSv1'), json_encode($ssl));
+$plain = try_connect(null, 33307, $err);
+check('plain client still accepted when TLS is optional', $plain !== null, (string) $err);
+$plain?->close();
+$bad = try_connect($otherCa, 33307, $err);
+check('client that trusts another CA refuses the proxy', $bad === null);
+$plain = try_connect(null, 33327, $err);
+check('TLS-required proxy refuses a plain client (3159)', $plain === null && str_starts_with((string) $err, '3159'), (string) $err);
+$req = try_connect($ca, 33327, $err);
+check('TLS-required proxy accepts a TLS client', $req !== null && bind($req, $t1) && rows($req, 'SELECT id FROM orders') !== null, (string) $err);
+$req?->close();
 check('SELECT @@version works before binding', rows($db, 'SELECT @@version AS v') !== null);
 $r = $db->query('SELECT * FROM orders');
 check('tables are refused before a tenant is bound', $r === false && str_contains($db->error, 'no tenant'), $db->error);

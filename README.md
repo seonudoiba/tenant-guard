@@ -136,10 +136,19 @@ request, such as a session id. Never use it for business data.
 addr = "127.0.0.1:3307"
 admin_addr = "127.0.0.1:9307"     # /healthz, /readyz, /metrics
 
+[listen.tls]                      # optional: TLS for application connections
+cert = "/etc/tenant-guard/proxy-cert.pem"
+key = "/etc/tenant-guard/proxy-key.pem"
+required = true                   # refuse clients that do not use TLS
+
 [backend]
 addr = "127.0.0.1:3306"
 user = "tenant_guard"             # the proxy's own database user (DML rights only)
 password_file = "/etc/tenant-guard/backend.pass"
+
+[backend.tls]                     # as MySQL's --ssl-mode
+mode = "verify_ca"                # disabled | preferred (default) | required | verify_ca | verify_identity
+ca = "/etc/tenant-guard/mysql-ca.pem"
 
 [token]
 secret_file = "/etc/tenant-guard/token.key"
@@ -150,6 +159,14 @@ mode = "observe"                  # observe | enforce | strict
 ```
 
 See [`tenant-guard.example.toml`](tenant-guard.example.toml) for every option.
+
+**TLS.** The proxy can encrypt both legs. Applications connect with their
+driver's usual TLS options (`MYSQLI_CLIENT_SSL`, `ssl_ca`, `sslmode`), as they
+would to MySQL. The proxy reaches the database the way `mysql --ssl-mode` does.
+It uses TLS 1.2 or 1.3 through rustls, with post-quantum key exchange
+(X25519MLKEM768) when both ends support it. Over TLS, `caching_sha2_password`
+sends the backend password inside the encrypted channel, so it needs no RSA key
+exchange.
 
 ### 3. Start it
 
@@ -260,7 +277,9 @@ from sending the same statement straight to MySQL:
 | Derived table (`EXISTS` added) | 1937 µs | 2191 µs | 201 µs | 554 µs |
 | Update one row | 1688 µs | 1925 µs | 190 µs | 359 µs |
 
-Most of the added time is the extra network hop. Deciding what to do with a
+Most of the added time is the extra network hop. These figures are with plain
+TCP on both legs. With `[backend.tls]` on and the direct baseline still plain,
+the added time rose by roughly 50–70 µs at the median. Deciding what to do with a
 statement takes 7–41 µs on a cache hit and 44–241 µs without the cache
 (`cargo run --release -p tg-sql --example decision_time`). Prepared statements
 are analysed once, at prepare time.

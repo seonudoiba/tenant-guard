@@ -5,12 +5,32 @@
 addr = "127.0.0.1:3307"          # applications connect here
 admin_addr = "127.0.0.1:9307"    # GET /healthz, GET /metrics
 
+# TLS for application connections. Without this section clients connect in plain
+# text, which is fine on localhost or a Unix-socket-only host.
+# [listen.tls]
+# cert = "secrets/proxy-cert.pem"  # PEM chain the proxy shows to clients
+# key = "secrets/proxy-key.pem"
+# required = true                  # refuse clients that do not use TLS (error 3159)
+
 [backend]
 addr = "127.0.0.1:3306"
 user = "tenant_guard"            # the proxy's own database user (DML rights only)
 password_file = "secrets/backend.pass"
 # password_env = "TG_BACKEND_PASSWORD"
 database = "app"                 # used when the client names no database
+
+# TLS to the database, as MySQL's --ssl-mode:
+#   disabled         never
+#   preferred        if the server offers it; certificate not checked (default)
+#   required         always; certificate not checked unless `ca` is set
+#   verify_ca        always; certificate must chain to `ca`
+#   verify_identity  always; chain to `ca` and match server_name
+[backend.tls]
+mode = "preferred"
+# ca = "secrets/mysql-ca.pem"      # MySQL's auto-generated CA is ca.pem in its data directory
+# server_name = "db.internal"      # for verify_identity; default: the host in backend.addr
+# cert = "secrets/client-cert.pem" # client certificate, if the server requires one
+# key = "secrets/client-key.pem"
 
 # Users the application logs in to the proxy with (mysql_native_password).
 # password_hash is MySQL's native form: `*` and 40 hex digits.

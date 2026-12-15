@@ -10,6 +10,7 @@ pub mod handshake;
 pub mod packet;
 pub mod response;
 pub mod stmt;
+pub mod tls;
 
 pub use packet::{Packet, PacketStream};
 

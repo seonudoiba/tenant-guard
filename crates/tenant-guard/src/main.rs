@@ -128,7 +128,17 @@ async fn main() -> anyhow::Result<()> {
             cfg.keys(&base)?;
             cfg.users()?;
             cfg.backend_password(&base)?;
-            println!("configuration OK (mode: {:?}, id type: {:?})", cfg.policy.mode, reg.id_type);
+            let client_tls = cfg.client_tls(&base)?;
+            cfg.backend_tls(&base)?;
+            let tls = match &client_tls {
+                Some(t) if t.required => "required",
+                Some(_) => "optional",
+                None => "off",
+            };
+            println!(
+                "configuration OK (mode: {:?}, id type: {:?}, client TLS: {tls}, backend TLS: {:?})",
+                cfg.policy.mode, reg.id_type, cfg.backend.tls.mode
+            );
             Ok(())
         }
         Command::Token { command } => {
@@ -186,7 +196,10 @@ async fn registry(command: RegistryCommand, config: &Path, base: &Path) -> anyho
     let column = column
         .or_else(|| cfg.as_ref().map(|c| c.tenancy.default_column.clone()))
         .unwrap_or_else(|| "tenant_id".to_owned());
-    draft::run(draft::DraftArgs { addr, user, password, databases, column, out, force }).await
+    let default_tls = config::BackendTlsConfig::default();
+    let tls_cfg = cfg.as_ref().map_or(&default_tls, |c| &c.backend.tls);
+    let tls = config::backend_tls_from(tls_cfg, &addr, base)?;
+    draft::run(draft::DraftArgs { addr, user, password, databases, column, out, force, tls }).await
 }
 
 async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
@@ -212,6 +225,8 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
         users: Users(users),
         max_packet: cfg.limits.max_packet_mb << 20,
         plan_cache_bytes: cfg.limits.plan_cache_mb << 20,
+        client_tls: cfg.client_tls(base)?,
+        backend_tls: cfg.backend_tls(base)?,
     };
     let shared = Arc::new(Shared::new(proxy_cfg, audit).await?);
 

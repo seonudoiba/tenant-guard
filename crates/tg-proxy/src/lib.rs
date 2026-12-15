@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tg_observe::{AuditLog, Counters};
 use tg_policy::{Mode, Registry, TokenKeys};
 use tg_protocol::PacketStream;
-use tg_protocol::handshake::{ServerHandshake, UserStore};
+use tg_protocol::handshake::{ClientTls, ServerHandshake, UserStore};
+use tg_protocol::tls::{BackendTls, Stream};
 use tg_sql::PlanCache;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
@@ -29,6 +30,10 @@ pub struct ProxyConfig {
     pub max_packet: usize,
     /// Plan cache size in bytes; 0 disables the cache.
     pub plan_cache_bytes: u64,
+    /// TLS for application connections.
+    pub client_tls: Option<ClientTls>,
+    /// TLS to the database.
+    pub backend_tls: BackendTls,
 }
 
 /// Frontend users: name → `mysql_native_password` hash (`*HEX`).
@@ -58,10 +63,17 @@ impl Shared {
         let stream = TcpStream::connect(&cfg.backend_addr)
             .await
             .map_err(|source| ProxyError::Backend { addr: cfg.backend_addr.clone(), source })?;
-        let mut io = PacketStream::new(stream, cfg.max_packet);
+        let mut io = PacketStream::new(Stream::Plain(stream), cfg.max_packet);
         let greeting = io.read().await?;
         let hs = ServerHandshake::parse(&greeting.payload)?;
-        info!(backend = %cfg.backend_addr, version = %hs.server_version, "backend reachable");
+        info!(
+            backend = %cfg.backend_addr,
+            version = %hs.server_version,
+            backend_offers_tls = hs.capabilities & tg_protocol::consts::cap::SSL != 0,
+            backend_tls = ?cfg.backend_tls.mode,
+            client_tls = cfg.client_tls.as_ref().map_or("off", |t| if t.required { "required" } else { "optional" }),
+            "backend reachable"
+        );
         let plan_cache = PlanCache::new(cfg.plan_cache_bytes);
         Ok(Shared {
             plan_cache,

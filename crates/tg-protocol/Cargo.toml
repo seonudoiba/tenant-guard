@@ -10,14 +10,18 @@ rust-version.workspace = true
 bytes = "1.12.2"
 getrandom = "0.4.4"
 rsa = "0.9.10"
+rustls = "0.23.49"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
 sha1 = "0.11.0"
 sha1_010 = { package = "sha1", version = "0.10" }
 sha2 = "0.11.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["io-util", "net"] }
+tokio-rustls = "0.26.6"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+rcgen = "0.14.7"
 tokio = { version = "1.54.2", features = ["rt", "macros", "io-util", "net"] }

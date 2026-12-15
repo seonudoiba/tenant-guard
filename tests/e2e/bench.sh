@@ -29,6 +29,7 @@ head -c 48 /dev/urandom | base64 > "$WORK/secrets/token.key"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/platform.key"
 printf 'tg-backend-test' > "$WORK/secrets/backend.pass"
 HASH=$("${PHP[@]}" -r 'echo "*".strtoupper(sha1(sha1("app-test-pw", true)));')
+"$HERE/certs.sh" "$WORK"
 
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT

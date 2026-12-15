@@ -2,9 +2,11 @@
 //! Payloads of 16 MiB - 1 or more are split over several packets; they are joined
 //! on read and split again on write.
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream};
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::consts::MAX_PACKET;
+use crate::tls::{Rewind, Stream, TlsAcceptor, TlsConnector};
 use crate::{ProtocolError, Result};
 
 /// One logical packet (possibly joined from several physical ones).
@@ -36,17 +38,18 @@ impl Packet {
 
 /// A buffered packet connection.
 pub struct PacketStream<S> {
-    io: BufStream<S>,
+    // Not a BufStream: upgrading to TLS needs the bytes already read ahead.
+    io: BufReader<BufWriter<S>>,
     max_payload: usize,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
     pub fn new(stream: S, max_payload: usize) -> Self {
-        PacketStream { io: BufStream::new(stream), max_payload }
+        PacketStream { io: BufReader::new(BufWriter::new(stream)), max_payload }
     }
 
     pub fn get_ref(&self) -> &S {
-        self.io.get_ref()
+        self.io.get_ref().get_ref()
     }
 
     pub async fn read(&mut self) -> Result<Packet> {
@@ -98,6 +101,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
 
     pub async fn shutdown(&mut self) -> Result<()> {
         self.io.shutdown().await?;
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<Stream<S>> {
+    pub fn is_tls(&self) -> bool {
+        self.get_ref().is_tls()
+    }
+
+    /// Takes the plain socket out, with any bytes already read past the last
+    /// packet (the start of the peer's TLS handshake).
+    async fn take_plain(&mut self) -> Result<(S, Vec<u8>)> {
+        self.io.flush().await?;
+        let ahead = self.io.buffer().to_vec();
+        let old = std::mem::replace(&mut self.io, BufReader::new(BufWriter::new(Stream::Upgrading)));
+        match old.into_inner().into_inner() {
+            Stream::Plain(s) => Ok((s, ahead)),
+            _ => Err(ProtocolError::Malformed("TLS requested twice")),
+        }
+    }
+
+    /// Server side: run the TLS handshake after the client's SSLRequest.
+    pub async fn accept_tls(&mut self, acceptor: &TlsAcceptor) -> Result<()> {
+        let (s, ahead) = self.take_plain().await?;
+        let tls = acceptor.accept(Rewind::new(s, ahead)).await?;
+        self.io = BufReader::new(BufWriter::new(Stream::Server(Box::new(tls))));
+        Ok(())
+    }
+
+    /// Client side: run the TLS handshake after sending the SSLRequest.
+    pub async fn connect_tls(&mut self, connector: &TlsConnector, name: ServerName<'static>) -> Result<()> {
+        let (s, ahead) = self.take_plain().await?;
+        let tls = connector.connect(name, Rewind::new(s, ahead)).await?;
+        self.io = BufReader::new(BufWriter::new(Stream::Client(Box::new(tls))));
         Ok(())
     }
 }

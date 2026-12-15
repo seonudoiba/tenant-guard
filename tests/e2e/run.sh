@@ -23,15 +23,25 @@ head -c 48 /dev/urandom | base64 > "$WORK/secrets/token.key"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/platform.key"
 printf 'tg-backend-test' > "$WORK/secrets/backend.pass"
 HASH=$(php -r 'echo "*".strtoupper(sha1(sha1("app-test-pw", true)));')
+"$HERE/certs.sh" "$WORK"
 sed "s/@HASH@/$HASH/" "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
+# A second proxy that requires TLS from clients.
+sed -e "s/@HASH@/$HASH/" -e 's/^required = false/required = true/' -e 's/33307/33327/' -e 's/39307/39327/' \
+  -e 's/audit.jsonl/audit-required.jsonl/' "$HERE/tenant-guard.toml.in" > "$WORK/required.toml"
 
 "$TG" -c "$WORK/tenant-guard.toml" run > "$WORK/proxy.log" 2>&1 &
 PID=$!
-trap 'kill $PID 2>/dev/null || true' EXIT
+"$TG" -c "$WORK/required.toml" run > "$WORK/proxy-required.log" 2>&1 &
+PID2=$!
+trap 'kill $PID $PID2 2>/dev/null || true' EXIT
 sleep 2
 C="$WORK/tenant-guard.toml"
-php -d extension_dir="$PHP_EXT" -d extension=mysqli "$HERE/test.php" \
+echo "TLS from a standard client (openssl s_client -starttls mysql):"
+openssl s_client -starttls mysql -connect 127.0.0.1:33307 -CAfile "$WORK/secrets/test-ca.pem" \
+  -verify_return_error </dev/null 2>/dev/null | grep -E "^(Protocol|Negotiated TLS|Verify return code|    Cipher)" | sed 's/^ */  /' || true
+php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/test.php" \
   "$("$TG" -c "$C" token sign --tenant 1 --actor user:7)" \
   "$("$TG" -c "$C" token sign --tenant 2)" \
   "$("$TG" -c "$C" token sign --tenant '*:ro' --actor job:report)" \
-  "$("$TG" -c "$C" token sign --tenant '*' --actor test)"
+  "$("$TG" -c "$C" token sign --tenant '*' --actor test)" \
+  "$WORK/secrets/test-ca.pem" "$WORK/secrets/mysql-ca.pem"

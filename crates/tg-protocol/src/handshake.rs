@@ -4,6 +4,8 @@
 //!   application with `mysql_native_password`.
 //! * [`connect_backend`]: the proxy acts as a client and logs in to MySQL with its
 //!   own credentials (`mysql_native_password` or `caching_sha2_password`).
+//!
+//! Both sides can switch to TLS after the server greeting (SSLRequest).
 
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -13,7 +15,26 @@ use crate::buf::{Reader, put_lenenc_bytes, put_nul_str};
 use crate::consts::{UTF8MB4_GENERAL_CI, cap, status};
 use crate::packet::PacketStream;
 use crate::response::{err_packet, ok_packet, parse_err};
+use crate::tls::{BackendTls, Stream, TlsAcceptor, TlsConnector};
 use crate::{ProtocolError, Result};
+
+/// Length of an SSLRequest: capabilities, max packet, charset, 23 zero bytes.
+const SSL_REQUEST_LEN: usize = 32;
+
+/// Whether a client's first packet is an SSLRequest rather than a full response.
+pub fn is_ssl_request(payload: &[u8]) -> bool {
+    payload.len() == SSL_REQUEST_LEN
+        && payload.get(..4).is_some_and(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & cap::SSL != 0)
+}
+
+fn ssl_request(capabilities: u32, max_packet: u32, charset: u8) -> Vec<u8> {
+    let mut b = BytesMut::with_capacity(SSL_REQUEST_LEN);
+    b.put_u32_le(capabilities);
+    b.put_u32_le(max_packet);
+    b.put_u8(charset);
+    b.put_slice(&[0u8; 23]);
+    b.to_vec()
+}
 
 /// HandshakeV10, sent by the server.
 #[derive(Debug, Clone)]
@@ -186,16 +207,27 @@ pub struct AcceptedClient {
     pub capabilities: u32,
     /// Sequence id for the next packet the proxy sends (the OK is not sent yet).
     pub next_seq: u8,
+    /// The client switched to TLS.
+    pub tls: bool,
+}
+
+/// TLS for clients of the proxy.
+#[derive(Clone)]
+pub struct ClientTls {
+    pub acceptor: TlsAcceptor,
+    /// Refuse clients that do not switch to TLS.
+    pub required: bool,
 }
 
 /// Runs the server side of the handshake. On success the caller must send the
 /// final OK (or an ERR if the backend is unreachable) with `next_seq`.
 pub async fn accept_client<S, U>(
-    io: &mut PacketStream<S>,
+    io: &mut PacketStream<Stream<S>>,
     users: &U,
     connection_id: u32,
     server_version: &str,
     offered: u32,
+    tls: Option<&ClientTls>,
 ) -> Result<AcceptedClient>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -206,14 +238,26 @@ where
         server_version: server_version.to_owned(),
         connection_id,
         nonce: nonce.to_vec(),
-        capabilities: offered & !cap::STRIPPED,
+        capabilities: (offered & !cap::STRIPPED) | if tls.is_some() { cap::SSL } else { 0 },
         charset: UTF8MB4_GENERAL_CI,
         status: status::AUTOCOMMIT,
         auth_plugin: NATIVE.to_owned(),
     };
     io.write_flush(0, &hs.encode()).await?;
 
-    let p = io.read().await?;
+    let mut p = io.read().await?;
+    if is_ssl_request(&p.payload) {
+        if let Some(t) = tls {
+            io.accept_tls(&t.acceptor).await?;
+            p = io.read().await?;
+        }
+    }
+    if tls.is_some_and(|t| t.required) && !io.is_tls() {
+        // ER_SECURE_TRANSPORT_REQUIRED, as MySQL with require_secure_transport.
+        let msg = "Connections using insecure transport are prohibited (tenant-guard requires TLS)";
+        io.write_flush(p.seq.wrapping_add(1), &err_packet(3159, "HY000", msg)).await?;
+        return Err(ProtocolError::Auth("client did not use TLS".into()));
+    }
     let client = match ClientHandshake::parse(&p.payload) {
         Ok(c) => c,
         Err(e) => {
@@ -247,7 +291,7 @@ where
         io.write_flush(seq, &err_packet(1045, "28000", &msg)).await?;
         return Err(ProtocolError::Auth(format!("bad credentials for `{}`", client.username)));
     }
-    Ok(AcceptedClient { handshake: client, capabilities, next_seq: seq })
+    Ok(AcceptedClient { handshake: client, capabilities: capabilities & !cap::SSL, next_seq: seq, tls: io.is_tls() })
 }
 
 /// Sends the OK that ends a successful client handshake.
@@ -266,6 +310,7 @@ pub struct BackendLogin<'a> {
     pub capabilities: u32,
     pub charset: u8,
     pub attrs: Vec<(String, String)>,
+    pub tls: Option<&'a BackendTls>,
 }
 
 #[derive(Debug, Clone)]
@@ -274,11 +319,12 @@ pub struct BackendInfo {
     pub connection_id: u32,
     pub capabilities: u32,
     pub status: u16,
+    pub tls: bool,
 }
 
 /// Runs the client side of the handshake against MySQL.
 pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut PacketStream<S>,
+    io: &mut PacketStream<Stream<S>>,
     login: &BackendLogin<'_>,
 ) -> Result<BackendInfo> {
     let p = io.read().await?;
@@ -291,6 +337,19 @@ pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         capabilities &= !cap::CONNECT_WITH_DB;
     }
+    let mut seq = p.seq.wrapping_add(1);
+    if let Some((t, config)) = login.tls.and_then(|t| t.config.as_ref().map(|c| (t, c))) {
+        if hs.capabilities & cap::SSL != 0 {
+            capabilities |= cap::SSL;
+            seq = io.write_flush(seq, &ssl_request(capabilities, 1 << 30, login.charset)).await?;
+            io.connect_tls(&TlsConnector::from(config.clone()), t.server_name.clone()).await?;
+        } else if t.mode.required() {
+            return Err(ProtocolError::Unsupported(
+                "the backend does not offer TLS, and [backend.tls] mode requires it".into(),
+            ));
+        }
+    }
+    let tls = io.is_tls();
     let mut plugin = hs.auth_plugin.clone();
     let mut nonce = hs.nonce.clone();
     let scramble = |plugin: &str, nonce: &[u8]| -> Result<Vec<u8>> {
@@ -310,7 +369,7 @@ pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
         auth_plugin: Some(plugin.clone()),
         attrs: login.attrs.clone(),
     };
-    io.write_flush(p.seq.wrapping_add(1), &response.encode()).await?;
+    io.write_flush(seq, &response.encode()).await?;
 
     loop {
         let p = io.read().await?;
@@ -321,8 +380,9 @@ pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(BackendInfo {
                     server_version: hs.server_version,
                     connection_id: hs.connection_id,
-                    capabilities,
+                    capabilities: capabilities & !cap::SSL,
                     status,
+                    tls,
                 });
             }
             Some(0xff) => return Err(parse_err(&p.payload)?.into()),
@@ -336,9 +396,15 @@ pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
             }
             Some(0x01) if plugin == CACHING_SHA2 => match p.payload.get(1) {
                 Some(3) => {} // fast auth succeeded; OK follows
+                Some(4) if tls => {
+                    // Full auth over TLS: the password itself, as MySQL clients do.
+                    let mut pw = login.password.as_bytes().to_vec();
+                    pw.push(0);
+                    io.write_flush(seq, &pw).await?;
+                }
                 Some(4) => {
-                    // Full auth: ask for the server's RSA key, then send the
-                    // encrypted password.
+                    // Full auth without TLS: ask for the server's RSA key, then
+                    // send the encrypted password.
                     io.write_flush(seq, &[0x02]).await?;
                     let key = io.read().await?;
                     let seq = key.seq.wrapping_add(1);
@@ -409,12 +475,12 @@ mod tests {
     async fn login_against_ourselves() {
         let (a, b) = tokio::io::duplex(4096);
         let server = tokio::spawn(async move {
-            let mut io = PacketStream::new(a, 1 << 20);
-            let acc = accept_client(&mut io, &Users, 1, "8.4.0", cap::OFFERED).await?;
+            let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
+            let acc = accept_client(&mut io, &Users, 1, "8.4.0", cap::OFFERED, None).await?;
             finish_accept(&mut io, acc.next_seq).await?;
             Ok::<_, ProtocolError>(acc)
         });
-        let mut io = PacketStream::new(b, 1 << 20);
+        let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
         let login = BackendLogin {
             user: "app",
             password: "pw",
@@ -422,6 +488,7 @@ mod tests {
             capabilities: cap::OFFERED,
             charset: UTF8MB4_GENERAL_CI,
             attrs: vec![],
+            tls: None,
         };
         let info = connect_backend(&mut io, &login).await.unwrap();
         assert_eq!(info.capabilities & cap::MULTI_STATEMENTS, 0);
@@ -433,10 +500,10 @@ mod tests {
     async fn wrong_password_is_refused() {
         let (a, b) = tokio::io::duplex(4096);
         let server = tokio::spawn(async move {
-            let mut io = PacketStream::new(a, 1 << 20);
-            accept_client(&mut io, &Users, 1, "8.4.0", cap::OFFERED).await.map(|_| ())
+            let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
+            accept_client(&mut io, &Users, 1, "8.4.0", cap::OFFERED, None).await.map(|_| ())
         });
-        let mut io = PacketStream::new(b, 1 << 20);
+        let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
         let login = BackendLogin {
             user: "app",
             password: "nope",
@@ -444,11 +511,154 @@ mod tests {
             capabilities: cap::OFFERED,
             charset: UTF8MB4_GENERAL_CI,
             attrs: vec![],
+            tls: None,
         };
         match connect_backend(&mut io, &login).await {
             Err(ProtocolError::Server { code: 1045, .. }) => {}
             other => panic!("expected access denied, got {other:?}"),
         }
         assert!(server.await.unwrap().is_err());
+    }
+
+    mod tls {
+        use super::*;
+        use crate::tls::{BackendTlsMode, BackendTlsOptions, backend_tls, server_config};
+
+        struct Certs {
+            dir: std::path::PathBuf,
+        }
+
+        impl Certs {
+            /// A self-signed certificate for `localhost`.
+            fn new(tag: &str) -> Self {
+                let dir = std::env::temp_dir().join(format!("tg-tls-{tag}-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let c = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+                std::fs::write(dir.join("cert.pem"), c.cert.pem()).unwrap();
+                std::fs::write(dir.join("key.pem"), c.signing_key.serialize_pem()).unwrap();
+                Certs { dir }
+            }
+            fn cert(&self) -> std::path::PathBuf {
+                self.dir.join("cert.pem")
+            }
+            fn key(&self) -> std::path::PathBuf {
+                self.dir.join("key.pem")
+            }
+        }
+
+        impl Drop for Certs {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn login<'a>(tls: Option<&'a BackendTls>) -> BackendLogin<'a> {
+            BackendLogin {
+                user: "app",
+                password: "pw",
+                database: None,
+                capabilities: cap::OFFERED,
+                charset: UTF8MB4_GENERAL_CI,
+                attrs: vec![],
+                tls,
+            }
+        }
+
+        /// Runs our server side (with `server_tls`) against our client side (with `client_tls`).
+        async fn run(server_tls: Option<ClientTls>, client_tls: Option<BackendTls>) -> (Result<BackendInfo>, Result<AcceptedClient>) {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let server = tokio::spawn(async move {
+                let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
+                let acc = accept_client(&mut io, &Users, 1, "8.4.0", cap::OFFERED, server_tls.as_ref()).await?;
+                finish_accept(&mut io, acc.next_seq).await?;
+                // Prove the connection still carries packets after login.
+                let p = io.read().await?;
+                io.write_flush(p.seq.wrapping_add(1), &p.payload).await?;
+                Ok::<_, ProtocolError>(acc)
+            });
+            let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
+            let info = match connect_backend(&mut io, &login(client_tls.as_ref())).await {
+                Ok(info) => {
+                    io.write_flush(0, b"echo").await.unwrap();
+                    assert_eq!(io.read().await.unwrap().payload, b"echo");
+                    Ok(info)
+                }
+                Err(e) => Err(e),
+            };
+            // Close our end, so a server still waiting for a packet sees EOF.
+            drop(io);
+            (info, server.await.unwrap())
+        }
+
+        fn acceptor(c: &Certs, required: bool) -> ClientTls {
+            ClientTls { acceptor: TlsAcceptor::from(server_config(&c.cert(), &c.key()).unwrap()), required }
+        }
+
+        fn connector(c: &Certs, mode: BackendTlsMode, name: &str) -> BackendTls {
+            let ca = c.cert();
+            backend_tls(&BackendTlsOptions { mode, ca: Some(&ca), client_cert: None, server_name: name }).unwrap()
+        }
+
+        #[tokio::test]
+        async fn login_over_verified_tls() {
+            let c = Certs::new("ok");
+            let (info, acc) = run(Some(acceptor(&c, true)), Some(connector(&c, BackendTlsMode::VerifyIdentity, "localhost"))).await;
+            assert!(info.unwrap().tls);
+            let acc = acc.unwrap();
+            assert!(acc.tls);
+            assert_eq!(acc.capabilities & cap::SSL, 0, "SSL must not leak into the relayed capabilities");
+        }
+
+        #[tokio::test]
+        async fn host_name_is_checked_only_by_verify_identity() {
+            let c = Certs::new("name");
+            let (info, _) = run(Some(acceptor(&c, false)), Some(connector(&c, BackendTlsMode::VerifyIdentity, "db.example"))).await;
+            assert!(info.is_err(), "wrong host name must fail verify_identity");
+            let (info, _) = run(Some(acceptor(&c, false)), Some(connector(&c, BackendTlsMode::VerifyCa, "db.example"))).await;
+            assert!(info.unwrap().tls);
+        }
+
+        #[tokio::test]
+        async fn unknown_ca_is_refused() {
+            let server = Certs::new("srv");
+            let other = Certs::new("other");
+            let (info, _) = run(Some(acceptor(&server, false)), Some(connector(&other, BackendTlsMode::VerifyCa, "localhost"))).await;
+            assert!(info.is_err());
+            // Without a CA, `required` encrypts but trusts any certificate.
+            let any = backend_tls(&BackendTlsOptions {
+                mode: BackendTlsMode::Required,
+                ca: None,
+                client_cert: None,
+                server_name: "localhost",
+            })
+            .unwrap();
+            let (info, _) = run(Some(acceptor(&server, false)), Some(any)).await;
+            assert!(info.unwrap().tls);
+        }
+
+        #[tokio::test]
+        async fn plain_client_is_refused_when_tls_is_required() {
+            let c = Certs::new("req");
+            let (info, acc) = run(Some(acceptor(&c, true)), None).await;
+            match info {
+                Err(ProtocolError::Server { code: 3159, .. }) => {}
+                other => panic!("expected 3159, got {other:?}"),
+            }
+            assert!(acc.is_err());
+            // Optional TLS: a plain client still logs in.
+            let (info, acc) = run(Some(acceptor(&c, false)), None).await;
+            assert!(!info.unwrap().tls);
+            assert!(!acc.unwrap().tls);
+        }
+
+        #[tokio::test]
+        async fn backend_without_tls() {
+            let c = Certs::new("none");
+            let (info, _) = run(None, Some(connector(&c, BackendTlsMode::VerifyCa, "localhost"))).await;
+            assert!(matches!(info, Err(ProtocolError::Unsupported(_))), "{info:?}");
+            let preferred = connector(&c, BackendTlsMode::Preferred, "localhost");
+            let (info, _) = run(None, Some(preferred)).await;
+            assert!(!info.unwrap().tls, "preferred falls back to plain");
+        }
     }
 }

@@ -9,6 +9,7 @@ use tg_protocol::PacketStream;
 use tg_protocol::client::{Row, query, quote};
 use tg_protocol::consts::{UTF8MB4_GENERAL_CI, cap};
 use tg_protocol::handshake::{BackendLogin, connect_backend};
+use tg_protocol::tls::{BackendTls, Stream};
 use tokio::net::TcpStream;
 
 pub struct DraftArgs {
@@ -19,6 +20,7 @@ pub struct DraftArgs {
     pub column: String,
     pub out: Option<std::path::PathBuf>,
     pub force: bool,
+    pub tls: BackendTls,
 }
 
 fn text(row: &Row, i: usize) -> String {
@@ -35,7 +37,7 @@ pub async fn run(a: DraftArgs) -> anyhow::Result<()> {
         }
     }
     let stream = TcpStream::connect(&a.addr).await.with_context(|| format!("connecting to {}", a.addr))?;
-    let mut io = PacketStream::new(stream, 64 << 20);
+    let mut io = PacketStream::new(Stream::Plain(stream), 64 << 20);
     let login = BackendLogin {
         user: &a.user,
         password: &a.password,
@@ -43,6 +45,7 @@ pub async fn run(a: DraftArgs) -> anyhow::Result<()> {
         capabilities: cap::OFFERED,
         charset: UTF8MB4_GENERAL_CI,
         attrs: vec![("_client_name".into(), "tenant-guard-draft".into())],
+        tls: Some(&a.tls),
     };
     let info = connect_backend(&mut io, &login).await.context("logging in")?;
     let caps = info.capabilities;

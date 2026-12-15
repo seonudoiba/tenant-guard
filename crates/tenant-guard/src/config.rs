@@ -7,6 +7,8 @@ use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use tg_policy::registry::{RegistryConfig, TablesConfig, TenancyConfig};
 use tg_policy::{Mode, Registry, TokenKeys};
+use tg_protocol::handshake::ClientTls;
+use tg_protocol::tls::{BackendTls, BackendTlsMode, BackendTlsOptions, TlsAcceptor, backend_tls, server_config};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,12 +37,53 @@ pub struct Listen {
     pub addr: String,
     #[serde(default = "default_admin")]
     pub admin_addr: String,
+    /// TLS for application connections. Without it, clients connect in plain text.
+    pub tls: Option<ListenTls>,
 }
 
 impl Default for Listen {
     fn default() -> Self {
-        Listen { addr: default_listen(), admin_addr: default_admin() }
+        Listen { addr: default_listen(), admin_addr: default_admin(), tls: None }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenTls {
+    /// PEM certificate chain the proxy shows to clients.
+    pub cert: PathBuf,
+    /// PEM private key for `cert`.
+    pub key: PathBuf,
+    /// Refuse clients that do not switch to TLS (MySQL's require_secure_transport).
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    Disabled,
+    #[default]
+    Preferred,
+    Required,
+    VerifyCa,
+    VerifyIdentity,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BackendTlsConfig {
+    /// As MySQL's --ssl-mode: disabled, preferred (default), required, verify_ca,
+    /// verify_identity.
+    #[serde(default)]
+    pub mode: TlsMode,
+    /// PEM CA certificate(s) the server's certificate must chain to.
+    pub ca: Option<PathBuf>,
+    /// Client certificate and key, for servers that require one.
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    /// Name checked by verify_identity. Default: the host part of backend.addr.
+    pub server_name: Option<String>,
 }
 
 fn default_listen() -> String {
@@ -61,6 +104,8 @@ pub struct Backend {
     /// Name of an environment variable holding the password.
     pub password_env: Option<String>,
     pub database: Option<String>,
+    #[serde(default)]
+    pub tls: BackendTlsConfig,
 }
 
 fn default_backend() -> String {
@@ -200,6 +245,56 @@ impl Config {
     }
 }
 
+impl Config {
+    /// TLS for application connections, if `[listen.tls]` is set.
+    pub fn client_tls(&self, base: &Path) -> anyhow::Result<Option<ClientTls>> {
+        let Some(t) = &self.listen.tls else { return Ok(None) };
+        let cfg = server_config(&resolve(base, &t.cert), &resolve(base, &t.key)).context("loading [listen.tls]")?;
+        Ok(Some(ClientTls { acceptor: TlsAcceptor::from(cfg), required: t.required }))
+    }
+
+    /// TLS for the backend connection, from `[backend.tls]`.
+    pub fn backend_tls(&self, base: &Path) -> anyhow::Result<BackendTls> {
+        backend_tls_from(&self.backend.tls, &self.backend.addr, base)
+    }
+}
+
+/// Backend TLS settings for `addr`; also used by `registry draft --host`.
+pub fn backend_tls_from(t: &BackendTlsConfig, addr: &str, base: &Path) -> anyhow::Result<BackendTls> {
+    let mode = match t.mode {
+        TlsMode::Disabled => BackendTlsMode::Disabled,
+        TlsMode::Preferred => BackendTlsMode::Preferred,
+        TlsMode::Required => BackendTlsMode::Required,
+        TlsMode::VerifyCa => BackendTlsMode::VerifyCa,
+        TlsMode::VerifyIdentity => BackendTlsMode::VerifyIdentity,
+    };
+    let ca = t.ca.as_deref().map(|p| resolve(base, p));
+    let client_cert = match (&t.cert, &t.key) {
+        (Some(c), Some(k)) => Some((resolve(base, c), resolve(base, k))),
+        (None, None) => None,
+        _ => bail!("[backend.tls] cert and key go together"),
+    };
+    let host = t.server_name.clone().unwrap_or_else(|| host_of(addr));
+    backend_tls(&BackendTlsOptions {
+        mode,
+        ca: ca.as_deref(),
+        client_cert: client_cert.as_ref().map(|(c, k)| (c.as_path(), k.as_path())),
+        server_name: &host,
+    })
+    .context("loading [backend.tls]")
+}
+
+/// `db.internal:3306` → `db.internal`, `[::1]:3306` → `::1`.
+fn host_of(addr: &str) -> String {
+    if let Some(rest) = addr.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest).to_owned();
+    }
+    match addr.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) => h.to_owned(),
+        _ => addr.to_owned(),
+    }
+}
+
 fn resolve(base: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() { p.to_owned() } else { base.join(p) }
 }
@@ -208,4 +303,48 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
     let start = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
     let end = b.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(start, |e| e + 1);
     &b[start..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_names_for_tls() {
+        assert_eq!(host_of("db.internal:3306"), "db.internal");
+        assert_eq!(host_of("127.0.0.1:3306"), "127.0.0.1");
+        assert_eq!(host_of("[::1]:3306"), "::1");
+        assert_eq!(host_of("db.internal"), "db.internal");
+    }
+
+    #[test]
+    fn tls_sections_parse() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [listen.tls]
+            cert = "c.pem"
+            key = "k.pem"
+            required = true
+            [backend]
+            user = "tg"
+            [backend.tls]
+            mode = "verify_identity"
+            ca = "ca.pem"
+            [token]
+            secret_file = "t.key"
+            [tenancy]
+            default_column = "tenant_id"
+            databases = ["app"]
+            "#,
+        )
+        .expect("parse");
+        assert!(cfg.listen.tls.as_ref().is_some_and(|t| t.required));
+        assert!(matches!(cfg.backend.tls.mode, TlsMode::VerifyIdentity));
+        // verify modes need a CA.
+        let no_ca = BackendTlsConfig { mode: TlsMode::VerifyCa, ..Default::default() };
+        assert!(backend_tls_from(&no_ca, "db:3306", Path::new(".")).is_err());
+        // The default is preferred, with no certificate check.
+        let d = backend_tls_from(&BackendTlsConfig::default(), "db:3306", Path::new(".")).expect("default");
+        assert_eq!(d.mode, BackendTlsMode::Preferred);
+    }
 }

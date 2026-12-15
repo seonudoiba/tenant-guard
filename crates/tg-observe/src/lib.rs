@@ -120,6 +120,8 @@ impl AuditLog {
 pub struct Counters {
     pub connections_total: AtomicU64,
     pub connections_active: AtomicU64,
+    /// Client connections that switched to TLS.
+    pub connections_tls: AtomicU64,
     pub statements_pass: AtomicU64,
     pub statements_rewrite: AtomicU64,
     pub statements_refuse: AtomicU64,
@@ -188,6 +190,7 @@ impl Counters {
         };
         line("tg_connections_total", "counter", "Client connections accepted.", format!("tg_connections_total {}\n", g(&self.connections_total)));
         line("tg_connections_active", "gauge", "Client connections open.", format!("tg_connections_active {}\n", g(&self.connections_active)));
+        line("tg_connections_tls_total", "counter", "Client connections that used TLS.", format!("tg_connections_tls_total {}\n", g(&self.connections_tls)));
         line(
             "tg_statements_total",
             "counter",

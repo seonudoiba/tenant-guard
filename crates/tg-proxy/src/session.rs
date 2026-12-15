@@ -15,13 +15,14 @@ use tg_protocol::response::{FirstPacket, classify_first, err_packet, ok_packet, 
 use tg_protocol::stmt::{
     ParamValue, execute_types, parse_execute_params, parse_prepare_ok, set_statement_id, statement_id, with_types,
 };
+use tg_protocol::tls::Stream;
 use tg_protocol::{Packet, PacketStream, ProtocolError};
 use tg_sql::{Analysis, CacheResult, Context, Outcome, Reason, Refusal, StatementKind};
 use tokio::net::TcpStream;
 
 use crate::{ProxyError, Shared};
 
-type Io = PacketStream<TcpStream>;
+type Io = PacketStream<Stream<TcpStream>>;
 type R<T> = Result<T, ProxyError>;
 
 /// A tenant id no real tenant has; used to analyze statements before binding.
@@ -68,9 +69,13 @@ enum Plan {
 
 pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
     let cfg = &shared.cfg;
-    let mut client = PacketStream::new(stream, cfg.max_packet);
+    let mut client = PacketStream::new(Stream::Plain(stream), cfg.max_packet);
     let offered = cap::OFFERED & (shared.backend_caps | cap::CONNECT_ATTRS);
-    let accepted = accept_client(&mut client, &cfg.users, conn_id, &shared.server_version, offered).await?;
+    let accepted =
+        accept_client(&mut client, &cfg.users, conn_id, &shared.server_version, offered, cfg.client_tls.as_ref()).await?;
+    if accepted.tls {
+        Counters::inc(&shared.counters.connections_tls);
+    }
 
     let database = accepted.handshake.database.clone().or_else(|| cfg.default_database.clone());
     if let Some(db) = &database {
@@ -91,7 +96,7 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
         }
     };
     let _ = backend_stream.set_nodelay(true);
-    let mut backend = PacketStream::new(backend_stream, cfg.max_packet);
+    let mut backend = PacketStream::new(Stream::Plain(backend_stream), cfg.max_packet);
     let mut attrs = vec![("_client_name".to_owned(), "tenant-guard".to_owned())];
     attrs.push(("tg_conn".to_owned(), conn_id.to_string()));
     let login = BackendLogin {
@@ -101,6 +106,7 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
         capabilities: accepted.capabilities,
         charset: if accepted.handshake.charset == 0 { UTF8MB4_GENERAL_CI } else { accepted.handshake.charset },
         attrs,
+        tls: Some(&cfg.backend_tls),
     };
     let info = match connect_backend(&mut backend, &login).await {
         Ok(i) => i,
