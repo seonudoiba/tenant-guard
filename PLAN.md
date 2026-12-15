@@ -94,8 +94,10 @@ client packet
 ### 3.2 Connection flow
 
 1. The client connects. The proxy runs the server side of the handshake itself and
-   terminates auth (`mysql_native_password`; `caching_sha2_password` over TLS, over a
-   Unix socket, or with RSA key exchange). `CLIENT_MULTI_STATEMENTS`, compression and
+   terminates auth: `caching_sha2_password` (fast path, checked against a stored
+   SHA256(SHA256(password)), so the password never crosses the network) or
+   `mysql_native_password`, switching each client to a plugin its user has a hash
+   for. `CLIENT_MULTI_STATEMENTS`, compression and
    `LOCAL INFILE` are removed from the capabilities it offers.
 2. The proxy takes a backend connection from its pool. It logs in with **its own**
    credentials (`caching_sha2_password` is required, since MySQL 8.4 disables

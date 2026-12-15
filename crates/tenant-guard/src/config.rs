@@ -7,7 +7,8 @@ use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use tg_policy::registry::{RegistryConfig, TablesConfig, TenancyConfig};
 use tg_policy::{Mode, Registry, TokenKeys};
-use tg_protocol::handshake::ClientTls;
+use tg_protocol::auth::parse_caching_sha2_hash;
+use tg_protocol::handshake::{ClientTls, Credentials};
 use tg_protocol::tls::{BackendTls, BackendTlsMode, BackendTlsOptions, TlsAcceptor, backend_tls, server_config};
 
 #[derive(Debug, Deserialize)]
@@ -124,7 +125,9 @@ pub struct Frontend {
 pub struct FrontendUser {
     pub name: String,
     /// `mysql_native_password` hash: `*` and 40 hex digits.
-    pub password_hash: String,
+    pub password_hash: Option<String>,
+    /// `caching_sha2_password` hash: SHA256(SHA256(password)), 64 hex digits.
+    pub caching_sha2_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,14 +230,29 @@ impl Config {
         bail!("set backend.password_file or backend.password_env")
     }
 
-    pub fn users(&self) -> anyhow::Result<HashMap<String, String>> {
+    pub fn users(&self) -> anyhow::Result<HashMap<String, Credentials>> {
         let mut m = HashMap::new();
         for u in &self.frontend.users {
-            let h = u.password_hash.trim();
-            if h.len() != 41 || !h.starts_with('*') || !h[1..].chars().all(|c| c.is_ascii_hexdigit()) {
-                bail!("frontend user `{}`: password_hash must be `*` and 40 hex digits", u.name);
+            let native = match u.password_hash.as_deref().map(str::trim) {
+                Some(h) if h.len() != 41 || !h.starts_with('*') || !h[1..].chars().all(|c| c.is_ascii_hexdigit()) => {
+                    bail!("frontend user `{}`: password_hash must be `*` and 40 hex digits", u.name);
+                }
+                h => h.map(str::to_ascii_uppercase),
+            };
+            let caching_sha2 = match u.caching_sha2_hash.as_deref().map(str::trim) {
+                Some(h) => Some(parse_caching_sha2_hash(&h.to_ascii_lowercase()).map_err(|_| {
+                    anyhow::anyhow!("frontend user `{}`: caching_sha2_hash must be 64 hex digits", u.name)
+                })?),
+                None => None,
+            };
+            if native.is_none() && caching_sha2.is_none() {
+                bail!(
+                    "frontend user `{}`: set caching_sha2_hash, password_hash or both \
+                     (`tenant-guard hash-password` prints them)",
+                    u.name
+                );
             }
-            if m.insert(u.name.clone(), h.to_ascii_uppercase()).is_some() {
+            if m.insert(u.name.clone(), Credentials { native, caching_sha2 }).is_some() {
                 bail!("frontend user `{}` is listed twice", u.name);
             }
         }
@@ -308,6 +326,25 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontend_user_hashes() {
+        let load = |users: &str| -> anyhow::Result<HashMap<String, Credentials>> {
+            let cfg: Config = toml::from_str(&format!(
+                "[backend]\nuser = \"tg\"\n[token]\nsecret_file = \"t\"\n[tenancy]\ndefault_column = \"tenant_id\"\ndatabases = [\"app\"]\n{users}"
+            ))?;
+            cfg.users()
+        };
+        let sha2 = tg_protocol::auth::caching_sha2_hash("pw");
+        let native = tg_protocol::auth::native_hash("pw");
+        let m = load(&format!("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"{}\"", sha2.to_uppercase())).unwrap();
+        assert!(m["a"].caching_sha2.is_some() && m["a"].native.is_none());
+        let m = load(&format!("[[frontend.users]]\nname = \"a\"\npassword_hash = \"{native}\"\ncaching_sha2_hash = \"{sha2}\"")).unwrap();
+        assert!(m["a"].caching_sha2.is_some() && m["a"].native.is_some());
+        assert!(load("[[frontend.users]]\nname = \"a\"").is_err(), "a user needs a hash");
+        assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"abc\"").is_err());
+        assert!(load("[[frontend.users]]\nname = \"a\"\npassword_hash = \"*12\"").is_err());
+    }
 
     #[test]
     fn host_names_for_tls() {

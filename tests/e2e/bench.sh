@@ -28,13 +28,14 @@ mkdir -p "$WORK/secrets"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/token.key"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/platform.key"
 printf 'tg-backend-test' > "$WORK/secrets/backend.pass"
-HASH=$("${PHP[@]}" -r 'echo "*".strtoupper(sha1(sha1("app-test-pw", true)));')
+HASH=$("${PHP[@]}" -r 'echo "*".strtoupper(sha1(sha1("legacy-test-pw", true)));')
+SHA2=$("${PHP[@]}" -r 'echo hash("sha256", hash("sha256", "app-test-pw", true));')
 "$HERE/certs.sh" "$WORK"
 
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
 start_proxy() { # $1 = name, $2 = port, $3 = admin port, $4 = plan cache MiB
-  sed -e "s/@HASH@/$HASH/" -e "s/127.0.0.1:33307/127.0.0.1:$2/" -e "s/127.0.0.1:39307/127.0.0.1:$3/" \
+  sed -e "s/@HASH@/$HASH/" -e "s/@SHA2@/$SHA2/" -e "s/127.0.0.1:33307/127.0.0.1:$2/" -e "s/127.0.0.1:39307/127.0.0.1:$3/" \
     -e "s/audit.jsonl/audit.$1.jsonl/" "$HERE/tenant-guard.toml.in" > "$WORK/$1.toml"
   printf '\n[limits]\nplan_cache_mb = %s\n' "$4" >> "$WORK/$1.toml"
   "$TG" -c "$WORK/$1.toml" run > "$WORK/$1.log" 2>&1 &

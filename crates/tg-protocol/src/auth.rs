@@ -88,6 +88,38 @@ pub fn caching_sha2_scramble(password: &[u8], nonce: &[u8]) -> Vec<u8> {
     p1.iter().zip(p3.iter()).map(|(a, b)| a ^ b).collect()
 }
 
+/// The stored form of a `caching_sha2_password` password for the proxy's own
+/// users: `SHA256(SHA256(pw))`, 64 lower-case hex digits. It checks the fast-path
+/// scramble without the password ever crossing the network, as MySQL does with
+/// its in-memory cache.
+pub fn caching_sha2_hash(password: &str) -> String {
+    sha256(&[&sha256(&[password.as_bytes()])]).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn parse_caching_sha2_hash(hash: &str) -> Result<[u8; 32]> {
+    let bad = || ProtocolError::Auth("caching_sha2 hash must be 64 hex digits".into());
+    if hash.len() != 64 {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(hash.get(i * 2..i * 2 + 2).ok_or_else(bad)?, 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+/// Server side check of a `caching_sha2_password` fast-path response against
+/// `SHA256(SHA256(pw))`: undo the XOR with `SHA256(stored + nonce)` and hash.
+pub fn caching_sha2_verify(stored: &[u8; 32], nonce: &[u8], response: &[u8]) -> bool {
+    if response.len() != 32 {
+        return false;
+    }
+    let mix = sha256(&[stored, nonce20(nonce)]);
+    let p1: Vec<u8> = response.iter().zip(mix.iter()).map(|(a, b)| a ^ b).collect();
+    let candidate = sha256(&[&p1]);
+    candidate.iter().zip(stored.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
 /// `caching_sha2_password` full authentication without TLS: the password plus a
 /// NUL, XORed with the nonce, encrypted with the server's RSA public key (OAEP).
 pub fn caching_sha2_rsa(password: &[u8], nonce: &[u8], public_key_pem: &str) -> Result<Vec<u8>> {
@@ -124,6 +156,23 @@ pub fn random_nonce() -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caching_sha2_round_trip() {
+        let nonce = random_nonce();
+        let stored = parse_caching_sha2_hash(&caching_sha2_hash("secret")).unwrap();
+        assert!(caching_sha2_verify(&stored, &nonce, &caching_sha2_scramble(b"secret", &nonce)));
+        assert!(!caching_sha2_verify(&stored, &nonce, &caching_sha2_scramble(b"Secret", &nonce)));
+        assert!(!caching_sha2_verify(&stored, &random_nonce(), &caching_sha2_scramble(b"secret", &nonce)));
+        assert!(!caching_sha2_verify(&stored, &nonce, &[]));
+        // A nonce with the trailing NUL some servers send gives the same result.
+        let mut n21 = nonce.to_vec();
+        n21.push(0);
+        assert!(caching_sha2_verify(&stored, &n21, &caching_sha2_scramble(b"secret", &nonce)));
+        // Known value: SHA256(SHA256("secret")).
+        assert_eq!(caching_sha2_hash("secret"), "3881219d087dd9c634373fd33dfa33a2cb6bfc6c520b64b8bb60ef2ceb534ae7");
+        assert!(parse_caching_sha2_hash("zz").is_err());
+    }
 
     #[test]
     fn native_round_trip() {

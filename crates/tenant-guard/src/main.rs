@@ -44,6 +44,9 @@ enum Command {
         #[command(subcommand)]
         command: RegistryCommand,
     },
+    /// Print the password hashes for a [[frontend.users]] entry. Reads the
+    /// password from standard input, so it stays out of shell history.
+    HashPassword,
 }
 
 #[derive(Subcommand)]
@@ -120,6 +123,9 @@ async fn main() -> anyhow::Result<()> {
     if let Command::Registry { command } = cli.command {
         return registry(command, &cli.config, &base).await;
     }
+    if let Command::HashPassword = cli.command {
+        return hash_password();
+    }
     let cfg = Config::load(&cli.config)?;
 
     match cli.command {
@@ -165,8 +171,25 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Run => run(cfg, &base).await,
-        Command::Registry { .. } => unreachable!("handled above"),
+        Command::Registry { .. } | Command::HashPassword => unreachable!("handled above"),
     }
+}
+
+fn hash_password() -> anyhow::Result<()> {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        eprint!("password (input is shown; pipe it in to hide it): ");
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).context("reading the password")?;
+    let password = line.strip_suffix('\n').unwrap_or(&line);
+    let password = password.strip_suffix('\r').unwrap_or(password);
+    if password.is_empty() {
+        bail!("empty password");
+    }
+    println!("caching_sha2_hash = \"{}\"", tg_protocol::auth::caching_sha2_hash(password));
+    println!("password_hash = \"{}\"   # mysql_native_password, for clients without caching_sha2", tg_protocol::auth::native_hash(password));
+    Ok(())
 }
 
 async fn registry(command: RegistryCommand, config: &Path, base: &Path) -> anyhow::Result<()> {

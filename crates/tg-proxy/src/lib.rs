@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tg_observe::{AuditLog, Counters};
 use tg_policy::{Mode, Registry, TokenKeys};
 use tg_protocol::PacketStream;
-use tg_protocol::handshake::{ClientTls, ServerHandshake, UserStore};
+use tg_protocol::auth::{CACHING_SHA2, NATIVE};
+use tg_protocol::handshake::{ClientTls, Credentials, ServerHandshake, UserStore};
 use tg_protocol::tls::{BackendTls, Stream};
 use tg_sql::PlanCache;
 use tokio::net::{TcpListener, TcpStream};
@@ -36,13 +37,19 @@ pub struct ProxyConfig {
     pub backend_tls: BackendTls,
 }
 
-/// Frontend users: name → `mysql_native_password` hash (`*HEX`).
+/// Frontend users and their password hashes.
 #[derive(Debug, Clone, Default)]
-pub struct Users(pub HashMap<String, String>);
+pub struct Users(pub HashMap<String, Credentials>);
 
 impl UserStore for Users {
-    fn native_hash(&self, user: &str) -> Option<String> {
+    fn credentials(&self, user: &str) -> Option<Credentials> {
         self.0.get(user).cloned()
+    }
+
+    /// caching_sha2_password once any user has a hash for it, as MySQL 8 does;
+    /// users with only a native hash are switched to it.
+    fn greeting_plugin(&self) -> &'static str {
+        if self.0.values().any(|c| c.caching_sha2.is_some()) { CACHING_SHA2 } else { NATIVE }
     }
 }
 

@@ -12,7 +12,7 @@ function check(string $name, bool $ok, string $info = ''): void {
     else { $fail++; echo "FAIL  $name  $info\n"; }
 }
 /** A connection, or null and the error in $err. $ca = null means plain text. */
-function try_connect(?string $ca, int $port = 33307, ?string &$err = null): ?mysqli {
+function try_connect(?string $ca, int $port = 33307, ?string &$err = null, string $user = 'app', string $pw = 'app-test-pw'): ?mysqli {
     $db = mysqli_init();
     $flags = 0;
     if ($ca !== null) {
@@ -20,7 +20,7 @@ function try_connect(?string $ca, int $port = 33307, ?string &$err = null): ?mys
         $db->options(MYSQLI_OPT_SSL_VERIFY_SERVER_CERT, true);
         $flags = MYSQLI_CLIENT_SSL;
     }
-    if (!@$db->real_connect('127.0.0.1', 'app', 'app-test-pw', 'app', $port, null, $flags)) {
+    if (!@$db->real_connect('127.0.0.1', $user, $pw, 'app', $port, null, $flags)) {
         $err = mysqli_connect_errno() . ' ' . mysqli_connect_error();
         return null;
     }
@@ -42,7 +42,17 @@ function col(?array $rows, string $c): array { return array_map(fn($r) => $r[$c]
 function bind(mysqli $db, string $token): bool { return $db->query("SET @__tenant = '$token'") === true; }
 
 $db = connect();
-check('connects over TLS, proxy certificate verified', true);
+check('connects over TLS, proxy certificate verified (caching_sha2_password)', true);
+$l = try_connect($ca, 33307, $err, 'legacy', 'legacy-test-pw');
+check('native-only user is switched to mysql_native_password', $l !== null, (string) $err);
+$l?->close();
+$l = try_connect(null, 33307, $err, 'app', 'app-test-pw');
+check('caching_sha2_password works without TLS too', $l !== null, (string) $err);
+$l?->close();
+foreach ([['app', 'wrong'], ['legacy', 'app-test-pw'], ['nobody', 'x']] as [$u, $p]) {
+    $l = try_connect($ca, 33307, $err, $u, $p);
+    check("bad login refused ($u)", $l === null && str_starts_with((string) $err, '1045'), (string) $err);
+}
 $ssl = rows($db, "SHOW SESSION STATUS LIKE 'Ssl_version'");
 check('proxy reaches MySQL over TLS (verify_ca)', str_starts_with($ssl[0]['Value'] ?? '', 'TLSv1'), json_encode($ssl));
 $plain = try_connect(null, 33307, $err);

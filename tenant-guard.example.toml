@@ -32,11 +32,16 @@ mode = "preferred"
 # cert = "secrets/client-cert.pem" # client certificate, if the server requires one
 # key = "secrets/client-key.pem"
 
-# Users the application logs in to the proxy with (mysql_native_password).
-# password_hash is MySQL's native form: `*` and 40 hex digits.
+# Users the application logs in to the proxy with. `tenant-guard hash-password`
+# reads a password from standard input and prints both lines.
+#   caching_sha2_hash  caching_sha2_password (MySQL 8's default): SHA256(SHA256(pw))
+#   password_hash      mysql_native_password: `*` and 40 hex digits
+# Give one or both. Clients are asked for caching_sha2_password when any user has
+# that hash; a user with only password_hash is switched to mysql_native_password.
 [[frontend.users]]
 name = "app"
-password_hash = "*0000000000000000000000000000000000000000"
+caching_sha2_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+# password_hash = "*0000000000000000000000000000000000000000"
 
 [token]
 secret_file = "secrets/token.key"              # at least 32 bytes

@@ -1,7 +1,7 @@
 //! Connection phase on both sides.
 //!
 //! * [`accept_client`]: the proxy acts as a server and authenticates the
-//!   application with `mysql_native_password`.
+//!   application with `caching_sha2_password` or `mysql_native_password`.
 //! * [`connect_backend`]: the proxy acts as a client and logs in to MySQL with its
 //!   own credentials (`mysql_native_password` or `caching_sha2_password`).
 //!
@@ -194,9 +194,38 @@ impl ClientHandshake {
     }
 }
 
-/// Checks a client's credentials. Returns the user's stored native hash.
+/// A frontend user's stored password hashes; at least one is set.
+#[derive(Debug, Clone, Default)]
+pub struct Credentials {
+    /// `mysql_native_password`: `*` and 40 hex digits.
+    pub native: Option<String>,
+    /// `caching_sha2_password`: `SHA256(SHA256(pw))`.
+    pub caching_sha2: Option<[u8; 32]>,
+}
+
+impl Credentials {
+    fn supports(&self, plugin: &str) -> bool {
+        match plugin {
+            NATIVE => self.native.is_some(),
+            CACHING_SHA2 => self.caching_sha2.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The plugin to switch a client to: caching_sha2 when the user has it.
+    fn preferred(&self) -> &'static str {
+        if self.caching_sha2.is_some() { CACHING_SHA2 } else { NATIVE }
+    }
+}
+
+/// The proxy's own users.
 pub trait UserStore {
-    fn native_hash(&self, user: &str) -> Option<String>;
+    fn credentials(&self, user: &str) -> Option<Credentials>;
+
+    /// The plugin named in the greeting, before the user name is known.
+    fn greeting_plugin(&self) -> &'static str {
+        NATIVE
+    }
 }
 
 /// The result of a successful client handshake.
@@ -234,6 +263,7 @@ where
     U: UserStore + ?Sized,
 {
     let nonce = auth::random_nonce();
+    let greeting: &'static str = users.greeting_plugin();
     let hs = ServerHandshake {
         server_version: server_version.to_owned(),
         connection_id,
@@ -241,7 +271,7 @@ where
         capabilities: (offered & !cap::STRIPPED) | if tls.is_some() { cap::SSL } else { 0 },
         charset: UTF8MB4_GENERAL_CI,
         status: status::AUTOCOMMIT,
-        auth_plugin: NATIVE.to_owned(),
+        auth_plugin: greeting.to_owned(),
     };
     io.write_flush(0, &hs.encode()).await?;
 
@@ -269,23 +299,39 @@ where
     let capabilities = client.capabilities & hs.capabilities;
     let mut seq = p.seq.wrapping_add(1);
     let mut response = client.auth_response.clone();
+    // Without PLUGIN_AUTH a client can only answer with a native scramble.
+    let plugin_auth = client.capabilities & cap::PLUGIN_AUTH != 0;
+    let mut plugin: &str = match client.auth_plugin.as_deref() {
+        _ if !plugin_auth => NATIVE,
+        Some(p) => p,
+        None => greeting,
+    };
+    let creds = users.credentials(&client.username);
 
-    if client.auth_plugin.as_deref().is_some_and(|p| p != NATIVE) {
-        // Ask the client to switch to mysql_native_password with our nonce.
+    if !creds.as_ref().is_some_and(|c| c.supports(plugin)) && plugin_auth {
+        // The client used a plugin this user has no hash for: switch it to one
+        // the user has (for an unknown user, the greeting's, to reveal nothing).
+        let target = creds.as_ref().map_or(greeting, Credentials::preferred);
         let mut b = BytesMut::new();
         b.put_u8(0xfe);
-        put_nul_str(&mut b, NATIVE.as_bytes());
+        put_nul_str(&mut b, target.as_bytes());
         put_nul_str(&mut b, &nonce);
         io.write_flush(seq, &b).await?;
         let p = io.read().await?;
         response = p.payload;
         seq = p.seq.wrapping_add(1);
+        plugin = target;
     }
 
-    let ok = match users.native_hash(&client.username) {
-        Some(hash) => auth::native_verify(&hash, &nonce, &response)?,
-        None => false,
+    let ok = match (&creds, plugin) {
+        (Some(Credentials { native: Some(hash), .. }), NATIVE) => auth::native_verify(hash, &nonce, &response)?,
+        (Some(Credentials { caching_sha2: Some(h), .. }), CACHING_SHA2) => auth::caching_sha2_verify(h, &nonce, &response),
+        _ => false,
     };
+    if ok && plugin == CACHING_SHA2 {
+        // AuthMoreData "fast auth success"; the OK follows.
+        seq = io.write_flush(seq, &[0x01, 0x03]).await?;
+    }
     if !ok {
         let msg = format!("Access denied for user '{}' (tenant-guard)", client.username);
         io.write_flush(seq, &err_packet(1045, "28000", &msg)).await?;
@@ -428,8 +474,63 @@ mod tests {
 
     struct Users;
     impl UserStore for Users {
-        fn native_hash(&self, user: &str) -> Option<String> {
-            (user == "app").then(|| auth::native_hash("pw"))
+        fn credentials(&self, user: &str) -> Option<Credentials> {
+            (user == "app").then(|| Credentials { native: Some(auth::native_hash("pw")), caching_sha2: None })
+        }
+    }
+
+    /// `both` has both hashes, `old` only native, `new` only caching_sha2.
+    struct Mixed(&'static str);
+    impl UserStore for Mixed {
+        fn credentials(&self, user: &str) -> Option<Credentials> {
+            let sha2 = || auth::parse_caching_sha2_hash(&auth::caching_sha2_hash("pw")).ok();
+            match user {
+                "both" => Some(Credentials { native: Some(auth::native_hash("pw")), caching_sha2: sha2() }),
+                "old" => Some(Credentials { native: Some(auth::native_hash("pw")), caching_sha2: None }),
+                "new" => Some(Credentials { native: None, caching_sha2: sha2() }),
+                _ => None,
+            }
+        }
+        fn greeting_plugin(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    async fn login_as(greeting: &'static str, user: &'static str, password: &'static str) -> Result<()> {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
+            let acc = accept_client(&mut io, &Mixed(greeting), 1, "8.4.0", cap::OFFERED, None).await?;
+            finish_accept(&mut io, acc.next_seq).await
+        });
+        let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
+        let login = BackendLogin {
+            user,
+            password,
+            database: None,
+            capabilities: cap::OFFERED,
+            charset: UTF8MB4_GENERAL_CI,
+            attrs: vec![],
+            tls: None,
+        };
+        let r = connect_backend(&mut io, &login).await.map(|_| ());
+        drop(io);
+        let s = server.await.expect("server task");
+        assert_eq!(r.is_ok(), s.is_ok(), "client and server disagree: {r:?} / {s:?}");
+        r
+    }
+
+    #[tokio::test]
+    async fn both_plugins_and_switching() {
+        for greeting in [CACHING_SHA2, NATIVE] {
+            for user in ["both", "old", "new"] {
+                login_as(greeting, user, "pw").await.unwrap_or_else(|e| panic!("{user} with {greeting}: {e}"));
+                match login_as(greeting, user, "wrong").await {
+                    Err(ProtocolError::Server { code: 1045, .. }) => {}
+                    other => panic!("{user} with {greeting} and a wrong password: {other:?}"),
+                }
+            }
+            assert!(login_as(greeting, "nobody", "pw").await.is_err());
         }
     }
 

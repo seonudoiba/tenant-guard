@@ -22,11 +22,12 @@ mkdir -p "$WORK/secrets"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/token.key"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/platform.key"
 printf 'tg-backend-test' > "$WORK/secrets/backend.pass"
-HASH=$(php -r 'echo "*".strtoupper(sha1(sha1("app-test-pw", true)));')
+HASH=$(php -r 'echo "*".strtoupper(sha1(sha1("legacy-test-pw", true)));')
+SHA2=$(php -r 'echo hash("sha256", hash("sha256", "app-test-pw", true));')
 "$HERE/certs.sh" "$WORK"
-sed "s/@HASH@/$HASH/" "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
+sed -e "s/@HASH@/$HASH/" -e "s/@SHA2@/$SHA2/" "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
 # A second proxy that requires TLS from clients.
-sed -e "s/@HASH@/$HASH/" -e 's/^required = false/required = true/' -e 's/33307/33327/' -e 's/39307/39327/' \
+sed -e "s/@HASH@/$HASH/" -e "s/@SHA2@/$SHA2/" -e 's/^required = false/required = true/' -e 's/33307/33327/' -e 's/39307/39327/' \
   -e 's/audit.jsonl/audit-required.jsonl/' "$HERE/tenant-guard.toml.in" > "$WORK/required.toml"
 
 "$TG" -c "$WORK/tenant-guard.toml" run > "$WORK/proxy.log" 2>&1 &

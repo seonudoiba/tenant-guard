@@ -150,6 +150,10 @@ password_file = "/etc/tenant-guard/backend.pass"
 mode = "verify_ca"                # disabled | preferred (default) | required | verify_ca | verify_identity
 ca = "/etc/tenant-guard/mysql-ca.pem"
 
+[[frontend.users]]                # what the app logs in to the proxy with
+name = "app"
+caching_sha2_hash = "…"           # printed by: echo "$APP_PW" | tenant-guard hash-password
+
 [token]
 secret_file = "/etc/tenant-guard/token.key"
 platform_secret_file = "/etc/tenant-guard/platform.key"   # for * and *:ro tokens
