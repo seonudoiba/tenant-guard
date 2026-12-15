@@ -24,6 +24,10 @@ impl<'a> Reader<'a> {
         self.remaining() == 0
     }
 
+    pub fn peek(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
     pub fn rest(&mut self) -> &'a [u8] {
         let r = &self.data[self.pos..];
         self.pos = self.data.len();

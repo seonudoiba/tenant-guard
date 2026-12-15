@@ -2,6 +2,7 @@
 
 mod admin;
 mod config;
+mod draft;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +38,45 @@ enum Command {
     Token {
         #[command(subcommand)]
         command: TokenCommand,
+    },
+    /// The table registry.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// Read information_schema and write a draft registry for review.
+    ///
+    /// Without --host/--user it connects with the [backend] settings of the
+    /// config file. The password comes from --password-file, --password-env, or
+    /// the config's backend password.
+    Draft {
+        /// Server address, e.g. 127.0.0.1:3306.
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        /// File holding the password.
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        /// Environment variable holding the password.
+        #[arg(long)]
+        password_env: Option<String>,
+        /// Database to guard (repeat for several). Defaults to [tenancy] databases.
+        #[arg(long = "database")]
+        databases: Vec<String>,
+        /// The tenant column. Defaults to [tenancy] default_column, then tenant_id.
+        #[arg(long)]
+        column: Option<String>,
+        /// Write to this file instead of standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Overwrite --out if it exists.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -76,8 +116,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let cfg = Config::load(&cli.config)?;
     let base = base_dir(&cli.config);
+    if let Command::Registry { command } = cli.command {
+        return registry(command, &cli.config, &base).await;
+    }
+    let cfg = Config::load(&cli.config)?;
 
     match cli.command {
         Command::CheckConfig => {
@@ -112,7 +155,38 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Run => run(cfg, &base).await,
+        Command::Registry { .. } => unreachable!("handled above"),
     }
+}
+
+async fn registry(command: RegistryCommand, config: &Path, base: &Path) -> anyhow::Result<()> {
+    let RegistryCommand::Draft { host, user, password_file, password_env, databases, column, out, force } = command;
+    // The config is optional here: the draft is often written before it exists.
+    let cfg = if config.exists() { Some(Config::load(config)?) } else { None };
+    let addr = host
+        .or_else(|| cfg.as_ref().map(|c| c.backend.addr.clone()))
+        .context("give --host or a config file with [backend]")?;
+    let user = user
+        .or_else(|| cfg.as_ref().map(|c| c.backend.user.clone()))
+        .context("give --user or a config file with [backend]")?;
+    let password = if let Some(p) = &password_file {
+        draft::read_password_file(p)?
+    } else if let Some(var) = &password_env {
+        std::env::var(var).with_context(|| format!("environment variable {var}"))?
+    } else if let Some(c) = &cfg {
+        c.backend_password(base)?
+    } else {
+        bail!("give --password-file or --password-env");
+    };
+    let databases = if databases.is_empty() {
+        cfg.as_ref().map(|c| c.tenancy.databases.clone()).unwrap_or_default()
+    } else {
+        databases
+    };
+    let column = column
+        .or_else(|| cfg.as_ref().map(|c| c.tenancy.default_column.clone()))
+        .unwrap_or_else(|| "tenant_id".to_owned());
+    draft::run(draft::DraftArgs { addr, user, password, databases, column, out, force }).await
 }
 
 async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {

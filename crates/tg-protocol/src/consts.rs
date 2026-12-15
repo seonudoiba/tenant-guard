@@ -31,9 +31,12 @@ pub mod cap {
     pub const QUERY_ATTRIBUTES: u32 = 1 << 27;
 
     /// Capabilities the proxy never lets through: multi-statements would let one
-    /// packet carry several statements, compression and LOCAL INFILE are not
-    /// supported, and these change packet formats the proxy must understand.
+    /// packet carry several statements; NO_SCHEMA makes the server ignore the
+    /// database in `db.table`, so names would not mean what the rewriter thinks;
+    /// compression and LOCAL INFILE are not supported; the rest change packet
+    /// formats the proxy must understand.
     pub const STRIPPED: u32 = MULTI_STATEMENTS
+        | NO_SCHEMA
         | COMPRESS
         | ZSTD_COMPRESSION
         | LOCAL_FILES
@@ -47,7 +50,6 @@ pub mod cap {
         | FOUND_ROWS
         | LONG_FLAG
         | CONNECT_WITH_DB
-        | NO_SCHEMA
         | ODBC
         | IGNORE_SPACE
         | PROTOCOL_41

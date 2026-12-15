@@ -227,7 +227,7 @@ business data.
 
 ### 4.2 Draft and drift check
 
-`tenant-guard registry draft --dsn …` reads `information_schema` and writes a draft:
+`tenant-guard registry draft --host … --user … --database …` reads `information_schema` and writes a draft:
 
 - every table with the tenant column becomes `tenant`;
 - the table that the tenant columns' foreign keys point to is suggested as `root`;

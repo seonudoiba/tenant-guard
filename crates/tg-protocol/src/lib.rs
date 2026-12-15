@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod buf;
+pub mod client;
 pub mod consts;
 pub mod handshake;
 pub mod packet;

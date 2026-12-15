@@ -78,8 +78,15 @@ helm install tenant-guard ./deploy/helm/tenant-guard
 ### 1. Generate the table list from your schema
 
 ```bash
-tenant-guard registry draft --dsn "mysql://admin@localhost/app" --column tenant_id > tenant-guard.toml
+tenant-guard registry draft --host 127.0.0.1:3306 --user tenant_guard \
+  --password-file secrets/backend.pass --database app --column tenant_id \
+  --out registry-draft.toml
 ```
+
+The draft goes to `registry-draft.toml` (or standard output without `--out`); copy
+its `[tenancy]` and `[tables]` sections into `tenant-guard.toml` once you have
+reviewed them. Without `--host` and `--user` it uses the `[backend]` settings of an
+existing config file.
 
 Not every table has a `tenant_id`, so each table gets one of six kinds:
 

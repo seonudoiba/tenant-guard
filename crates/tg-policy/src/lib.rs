@@ -1,6 +1,7 @@
 //! Policy types shared by the rewriter and the proxy: the table registry, tenant
 //! identities, signed tenant tokens and enforcement modes.
 
+pub mod draft;
 pub mod mode;
 pub mod registry;
 pub mod tenant;
