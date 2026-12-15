@@ -20,7 +20,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
             let path = req.split_whitespace().nth(1).unwrap_or("/");
             let (status, ctype, body) = match path {
                 "/healthz" => ("200 OK", "text/plain", "ok\n".to_owned()),
-                "/metrics" => ("200 OK", "text/plain; version=0.0.4", shared.counters.prometheus()),
+                "/metrics" => ("200 OK", "text/plain; version=0.0.4", shared.metrics()),
                 _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
             };
             let resp = format!(

@@ -195,7 +195,7 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
     let users = cfg.users()?;
     let backend_password = cfg.backend_password(base)?;
     let audit = match cfg.audit.path.as_str() {
-        "-" => AuditLog::stdout(cfg.audit.log_passes),
+        "-" => AuditLog::stdout(cfg.audit.log_passes).context("starting the audit writer")?,
         p => AuditLog::file(&base.join(p), cfg.audit.log_passes).with_context(|| format!("opening audit log {p}"))?,
     };
     if cfg.limits.max_packet_mb == 0 {
@@ -211,6 +211,7 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
         keys,
         users: Users(users),
         max_packet: cfg.limits.max_packet_mb << 20,
+        plan_cache_bytes: cfg.limits.plan_cache_mb << 20,
     };
     let shared = Arc::new(Shared::new(proxy_cfg, audit).await?);
 
@@ -221,9 +222,13 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
     info!(listen = %cfg.listen.addr, admin = %cfg.listen.admin_addr, mode = ?cfg.policy.mode, "tenant-guard started");
 
     tokio::spawn(admin::serve(admin, shared.clone()));
-    tokio::select! {
-        r = tg_proxy::serve(listener, shared) => r.context("listener failed")?,
-        _ = tokio::signal::ctrl_c() => info!("shutting down"),
-    }
-    Ok(())
+    let result = tokio::select! {
+        r = tg_proxy::serve(listener, shared.clone()) => r.context("listener failed"),
+        _ = tokio::signal::ctrl_c() => {
+            info!("shutting down");
+            Ok(())
+        }
+    };
+    shared.audit.flush();
+    result
 }

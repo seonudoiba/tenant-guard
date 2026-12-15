@@ -1,9 +1,9 @@
 //! Audit log (JSON lines) and counters.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,29 +35,62 @@ pub fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
-enum Sink {
-    Stdout,
-    File(BufWriter<File>),
-    Null,
+/// Lines are handed to a writer thread, so a statement never waits for the disk.
+/// The writer flushes whenever it has caught up, so lines reach the file within
+/// milliseconds. The queue is bounded: if the disk falls behind, sessions wait
+/// rather than lose lines.
+enum Msg {
+    Line(Vec<u8>),
+    /// Write everything queued so far, then answer.
+    Flush(SyncSender<()>),
 }
 
 pub struct AuditLog {
-    sink: Mutex<Sink>,
+    tx: Option<SyncSender<Msg>>,
     log_passes: bool,
 }
 
+const QUEUE: usize = 16 * 1024;
+
 impl AuditLog {
-    pub fn stdout(log_passes: bool) -> Self {
-        AuditLog { sink: Mutex::new(Sink::Stdout), log_passes }
+    pub fn stdout(log_passes: bool) -> io::Result<Self> {
+        Self::spawn(Box::new(io::stdout()), log_passes)
     }
 
     pub fn null() -> Self {
-        AuditLog { sink: Mutex::new(Sink::Null), log_passes: false }
+        AuditLog { tx: None, log_passes: false }
     }
 
     pub fn file(path: &Path, log_passes: bool) -> io::Result<Self> {
         let f = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(AuditLog { sink: Mutex::new(Sink::File(BufWriter::new(f))), log_passes })
+        Self::spawn(Box::new(f), log_passes)
+    }
+
+    fn spawn(out: Box<dyn Write + Send>, log_passes: bool) -> io::Result<Self> {
+        let (tx, rx) = sync_channel::<Msg>(QUEUE);
+        std::thread::Builder::new()
+            .name("tg-audit".into())
+            .spawn(move || {
+                let mut out = BufWriter::with_capacity(256 * 1024, out);
+                let mut waiting = Vec::new();
+                while let Ok(first) = rx.recv() {
+                    let mut msg = Some(first);
+                    while let Some(m) = msg.take().or_else(|| rx.try_recv().ok()) {
+                        match m {
+                            Msg::Line(line) => {
+                                let _ = out.write_all(&line);
+                            }
+                            Msg::Flush(ack) => waiting.push(ack),
+                        }
+                    }
+                    let _ = out.flush();
+                    for ack in waiting.drain(..) {
+                        let _ = ack.send(());
+                    }
+                }
+                let _ = out.flush();
+            })
+            .map(|_| AuditLog { tx: Some(tx), log_passes })
     }
 
     /// Whether plain passes (nothing rewritten or refused) are logged.
@@ -66,14 +99,19 @@ impl AuditLog {
     }
 
     pub fn write(&self, event: &AuditEvent<'_>) {
+        let Some(tx) = &self.tx else { return };
         let Ok(mut line) = serde_json::to_vec(event) else { return };
         line.push(b'\n');
-        let Ok(mut sink) = self.sink.lock() else { return };
-        let _ = match &mut *sink {
-            Sink::Stdout => io::stdout().lock().write_all(&line),
-            Sink::File(f) => f.write_all(&line).and_then(|_| f.flush()),
-            Sink::Null => Ok(()),
-        };
+        let _ = tx.send(Msg::Line(line));
+    }
+
+    /// Waits until every line written so far is on disk (for shutdown).
+    pub fn flush(&self) {
+        let Some(tx) = &self.tx else { return };
+        let (ack, done) = sync_channel(1);
+        if tx.send(Msg::Flush(ack)).is_ok() {
+            let _ = done.recv();
+        }
     }
 }
 
@@ -91,6 +129,46 @@ pub struct Counters {
     pub bind_failures: AtomicU64,
     pub backend_errors: AtomicU64,
     pub platform_statements: AtomicU64,
+    /// Time from receiving a statement to forwarding (or refusing) it, by plan
+    /// cache result: parsing, rewriting, policy and the audit line.
+    pub decision_time: [Histogram; DECISION_LABELS.len()],
+}
+
+/// Plan cache results, the label of `tg_decision_seconds`.
+pub const DECISION_LABELS: [&str; 5] = ["hit", "miss", "uncacheable", "bypass", "disabled"];
+
+/// Bucket upper bounds in microseconds.
+const BOUNDS_US: [u64; 14] = [5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000];
+
+/// A fixed-bucket histogram of durations.
+#[derive(Debug, Default)]
+pub struct Histogram {
+    buckets: [AtomicU64; BOUNDS_US.len()],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+}
+
+impl Histogram {
+    pub fn observe_us(&self, us: u64) {
+        if let Some(i) = BOUNDS_US.iter().position(|&b| us <= b) {
+            self.buckets[i].fetch_add(1, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    fn prometheus(&self, name: &str, labels: &str, out: &mut String) {
+        let mut cumulative = 0;
+        for (b, c) in BOUNDS_US.iter().zip(&self.buckets) {
+            cumulative += c.load(Ordering::Relaxed);
+            let le = *b as f64 / 1e6;
+            out.push_str(&format!("{name}_bucket{{{labels},le=\"{le}\"}} {cumulative}\n"));
+        }
+        let count = self.count.load(Ordering::Relaxed);
+        out.push_str(&format!("{name}_bucket{{{labels},le=\"+Inf\"}} {count}\n"));
+        out.push_str(&format!("{name}_sum{{{labels}}} {}\n", self.sum_us.load(Ordering::Relaxed) as f64 / 1e6));
+        out.push_str(&format!("{name}_count{{{labels}}} {count}\n"));
+    }
 }
 
 impl Counters {
@@ -127,6 +205,51 @@ impl Counters {
         line("tg_bind_failures_total", "counter", "Rejected tenant tokens.", format!("tg_bind_failures_total {}\n", g(&self.bind_failures)));
         line("tg_backend_errors_total", "counter", "Backend connection failures.", format!("tg_backend_errors_total {}\n", g(&self.backend_errors)));
         line("tg_platform_statements_total", "counter", "Statements in platform (*, *:ro) sessions.", format!("tg_platform_statements_total {}\n", g(&self.platform_statements)));
+        let mut body = String::new();
+        for (label, h) in DECISION_LABELS.iter().zip(&self.decision_time) {
+            h.prometheus("tg_decision_seconds", &format!("cache=\"{label}\""), &mut body);
+        }
+        line("tg_decision_seconds", "histogram", "Time tenant-guard adds before forwarding a statement, by plan cache result.", body);
         s
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn lines_reach_the_file_in_order() {
+        let path = std::env::temp_dir().join(format!("tg-audit-test-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let log = AuditLog::file(&path, false).expect("open");
+        let tables = vec!["orders".to_owned()];
+        for conn in 0..2000 {
+            log.write(&AuditEvent {
+                v: 1,
+                ts_ms: 0,
+                conn,
+                tenant: None,
+                actor: None,
+                mode: "enforce",
+                decision: "rewrite",
+                kind: "select",
+                command: "query",
+                tables: &tables,
+                reason: None,
+                detail: None,
+                sql_original: Some("SELECT 1"),
+                sql_rewritten: None,
+                latency_us: 1,
+            });
+        }
+        log.flush();
+        let text = std::fs::read_to_string(&path).expect("read");
+        let conns: Vec<u32> = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("json")["conn"].as_u64().expect("conn") as u32)
+            .collect();
+        assert_eq!(conns, (0..2000).collect::<Vec<_>>());
+        let _ = std::fs::remove_file(&path);
     }
 }

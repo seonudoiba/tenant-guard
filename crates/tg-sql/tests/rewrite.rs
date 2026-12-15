@@ -252,3 +252,95 @@ fn string_tenant_ids() {
     let a = analyze("SELECT * FROM orders", &ctx);
     insta::assert_debug_snapshot!(a.outcome);
 }
+
+#[test]
+fn string_escapes_survive_rewriting() {
+    // A value ending in a backslash must stay escaped, or MySQL would read the
+    // closing quote as part of the string and the rest of the statement
+    // (including the tenant predicate) could be pulled into a comment.
+    insta::assert_snapshot!(run(&[
+        r"SELECT * FROM orders WHERE a = 'x\\' OR b = ') OR 1=1 -- '",
+        r"SELECT * FROM orders WHERE a = 'it''s' AND b = 'x\'y' AND c = 'tab\tnl\n'",
+        r#"SELECT * FROM orders WHERE a = "dq\\n" AND b = 'é'"#,
+        r"INSERT INTO customers (name) VALUES ('back\\slash')",
+        "SELECT 1 /*! , (SELECT email FROM platform_users) */",
+        "SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders",
+        "SET sql_mode = 'NO_BACKSLASH_ESCAPES'",
+        "SET SESSION sql_mode = 'ANSI'",
+        "SET @@sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')",
+        "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE'",
+        "SET @@session.sql_mode = 'ansi_quotes'",
+        "SET sql_mode = DEFAULT",
+        "SET sql_mode = @saved",
+        "SET NAMES utf8mb4, sql_mode = 'TRADITIONAL'",
+        "SET NAMES utf8mb4, sql_mode = 'TRADITIONAL,NO_BACKSLASH_ESCAPES'",
+    ]));
+}
+
+/// Every statement in the snapshot corpus, then the same statement with every
+/// literal changed: the plan cache must always give exactly what a full analysis
+/// gives, whether it hits or not.
+#[test]
+fn plan_cache_agrees_with_full_analysis() {
+    use sqlparser::dialect::MySqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    use tg_sql::{CacheResult, PlanCache};
+
+    let mut corpus = Vec::new();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/snapshots")).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let body = text.splitn(3, "---\n").nth(2).unwrap_or_default();
+        let mut sql = String::new();
+        for line in body.lines() {
+            if line.starts_with("  => ") {
+                corpus.push(std::mem::take(&mut sql));
+            } else if !line.is_empty() || !sql.is_empty() {
+                if !sql.is_empty() {
+                    sql.push('\n');
+                }
+                sql.push_str(line);
+            }
+        }
+    }
+    assert!(corpus.len() > 100, "corpus too small: {}", corpus.len());
+
+    let mutate = |sql: &str| -> String {
+        let Ok(tokens) = Tokenizer::new(&MySqlDialect {}, sql).with_unescape(false).tokenize() else {
+            return sql.to_owned();
+        };
+        tokens
+            .iter()
+            .map(|t| match t {
+                Token::Number(n, false) => format!("{n}9"),
+                Token::SingleQuotedString(v) => format!("'{v}q'"),
+                Token::DoubleQuotedString(v) => format!("\"{v}q\""),
+                t => t.to_string(),
+            })
+            .collect()
+    };
+
+    let reg = registry();
+    let tenants = [
+        Tenant::One(TenantId::Int(42)),
+        Tenant::One(TenantId::Int(7)),
+        Tenant::One(TenantId::Str("acme".into())),
+        Tenant::All,
+        Tenant::AllReadOnly,
+    ];
+    let cache = PlanCache::new(64 << 20);
+    let mut hits = 0;
+    for strict in [false, true] {
+        for tenant in &tenants {
+            let ctx = Context { registry: &reg, tenant, strict };
+            for sql in &corpus {
+                for s in [sql.clone(), mutate(sql), mutate(&mutate(sql))] {
+                    let (got, how) = cache.analyze(&s, &ctx);
+                    assert_eq!(got, analyze(&s, &ctx), "{how:?} for tenant {tenant}, strict {strict}:\n{s}");
+                    hits += usize::from(how == CacheResult::Hit);
+                }
+            }
+        }
+    }
+    assert!(hits > corpus.len(), "only {hits} hits");
+    eprintln!("{} statements, {hits} hits, {} entries", corpus.len(), cache.entries());
+}

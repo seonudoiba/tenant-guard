@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.0.1"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/<org>/tenant-guard"
+repository = "https://github.com/seonudoiba/tenant-guard"
 rust-version = "1.85"
 
 [workspace.lints.rust]

@@ -11,6 +11,7 @@ use tg_observe::{AuditLog, Counters};
 use tg_policy::{Mode, Registry, TokenKeys};
 use tg_protocol::PacketStream;
 use tg_protocol::handshake::{ServerHandshake, UserStore};
+use tg_sql::PlanCache;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 
@@ -26,6 +27,8 @@ pub struct ProxyConfig {
     pub keys: TokenKeys,
     pub users: Users,
     pub max_packet: usize,
+    /// Plan cache size in bytes; 0 disables the cache.
+    pub plan_cache_bytes: u64,
 }
 
 /// Frontend users: name → `mysql_native_password` hash (`*HEX`).
@@ -42,6 +45,7 @@ pub struct Shared {
     pub cfg: ProxyConfig,
     pub audit: AuditLog,
     pub counters: Counters,
+    pub plan_cache: PlanCache,
     next_conn: AtomicU32,
     /// From the backend's greeting, read at startup.
     backend_caps: u32,
@@ -58,7 +62,9 @@ impl Shared {
         let greeting = io.read().await?;
         let hs = ServerHandshake::parse(&greeting.payload)?;
         info!(backend = %cfg.backend_addr, version = %hs.server_version, "backend reachable");
+        let plan_cache = PlanCache::new(cfg.plan_cache_bytes);
         Ok(Shared {
+            plan_cache,
             server_version: format!("{}-tenant-guard", hs.server_version),
             backend_caps: hs.capabilities,
             cfg,
@@ -69,12 +75,38 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Prometheus text for `/metrics`.
+    pub fn metrics(&self) -> String {
+        let s = &self.plan_cache.stats;
+        let g = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        let mut out = self.counters.prometheus();
+        out.push_str(&format!(
+            "# HELP tg_plan_cache_lookups_total Plan cache lookups by result.\n# TYPE tg_plan_cache_lookups_total counter\n\
+             tg_plan_cache_lookups_total{{result=\"hit\"}} {}\n\
+             tg_plan_cache_lookups_total{{result=\"miss\"}} {}\n\
+             tg_plan_cache_lookups_total{{result=\"uncacheable\"}} {}\n\
+             tg_plan_cache_lookups_total{{result=\"bypass\"}} {}\n\
+             # HELP tg_plan_cache_entries Statement shapes in the plan cache.\n# TYPE tg_plan_cache_entries gauge\n\
+             tg_plan_cache_entries {}\n",
+            g(&s.hits),
+            g(&s.misses),
+            g(&s.uncacheable),
+            g(&s.bypass),
+            self.plan_cache.entries()
+        ));
+        out
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
     #[error("backend {addr}: {source}")]
     Backend { addr: String, source: std::io::Error },
     #[error(transparent)]
     Protocol(#[from] tg_protocol::ProtocolError),
+    #[error("the backend session has NO_BACKSLASH_ESCAPES in sql_mode; tenant-guard cannot parse SQL safely")]
+    NoBackslashEscapes,
 }
 
 /// Accepts connections until the listener fails.

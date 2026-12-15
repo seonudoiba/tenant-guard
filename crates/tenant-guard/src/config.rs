@@ -122,12 +122,19 @@ fn default_audit() -> String {
 pub struct Limits {
     #[serde(default = "default_max_packet")]
     pub max_packet_mb: usize,
+    /// Memory for the plan cache, in MiB; 0 turns it off.
+    #[serde(default = "default_plan_cache")]
+    pub plan_cache_mb: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_packet_mb: default_max_packet() }
+        Limits { max_packet_mb: default_max_packet(), plan_cache_mb: default_plan_cache() }
     }
+}
+
+fn default_plan_cache() -> u64 {
+    64
 }
 
 fn default_max_packet() -> usize {

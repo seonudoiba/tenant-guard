@@ -20,7 +20,7 @@ use sqlparser::ast::{
     Value, VisitMut, VisitorMut, visit_expressions, visit_relations,
 };
 use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::Location;
 use tg_policy::{Lookup, Registry, TableKind, Tenant, TenantId};
 
@@ -98,9 +98,109 @@ pub struct Analysis {
     pub tables: Vec<String>,
 }
 
+/// Parser options: string literals are kept exactly as written (no unescaping),
+/// so a statement prints back with the same escapes MySQL will read. With
+/// unescaping, `'x\\'` would print as `'x\'`, and MySQL would read the closing
+/// quote as part of the string.
+fn options() -> ParserOptions {
+    ParserOptions { trailing_commas: false, unescape: false, require_semicolon_stmt_delimiter: true }
+}
+
+pub(crate) fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    Parser::new(&MySqlDialect {}).with_options(options()).try_with_sql(sql)?.parse_statements()
+}
+
+/// Reads a raw (still escaped) MySQL string literal body the way MySQL does with
+/// the default sql_mode.
+pub(crate) fn mysql_unescape(raw: &str, quote: char) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('0') => out.push('\0'),
+                Some('b') => out.push('\u{8}'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('Z') => out.push('\u{1a}'),
+                Some(c @ ('%' | '_')) => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                Some(c) => out.push(c),
+                None => out.push('\\'),
+            }
+        } else if c == quote && chars.peek() == Some(&quote) {
+            chars.next();
+            out.push(quote);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+thread_local! {
+    static LITERAL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Records that a decision depended on the value of a literal in the statement.
+/// The plan cache never shares a plan for such a statement between literal values.
+pub(crate) fn note_literal() {
+    LITERAL_READ.with(|c| c.set(true));
+}
+
+/// Like [`analyze`], and also says whether any decision read a literal's value.
+pub(crate) fn analyze_tracked(sql: &str, ctx: &Context<'_>) -> (Analysis, bool) {
+    LITERAL_READ.with(|c| c.set(false));
+    let a = analyze(sql, ctx);
+    (a, LITERAL_READ.with(std::cell::Cell::take))
+}
+
+/// Escapes a value for a raw single-quoted literal body.
+pub(crate) fn mysql_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1a}' => out.push_str("\\Z"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// MariaDB runs the text of `/*M! ... */` as SQL, but the parser reads it as a
+/// comment: a statement passed through unchanged would carry SQL that was never
+/// checked. (A `/*M!` inside a string literal is not a comment and is fine.)
+fn has_mariadb_executable_comment(sql: &str) -> bool {
+    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+    match Tokenizer::new(&MySqlDialect {}, sql).with_unescape(false).tokenize() {
+        Ok(tokens) => tokens
+            .iter()
+            .any(|t| matches!(t, Token::Whitespace(Whitespace::MultiLineComment(c)) if c.starts_with("M!"))),
+        Err(_) => true,
+    }
+}
+
 /// Parses and analyzes one statement for a session.
 pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
-    let mut stmts = match Parser::parse_sql(&MySqlDialect {}, sql) {
+    if sql.contains("/*M!") && has_mariadb_executable_comment(sql) {
+        return Analysis {
+            kind: StatementKind::Other,
+            outcome: Outcome::Refuse(Refusal::new(
+                Reason::Unparseable,
+                "MariaDB executable comments (/*M! ... */) are not supported",
+            )),
+            tables: vec![],
+        };
+    }
+    let mut stmts = match parse_statements(sql) {
         Ok(s) => s,
         Err(e) => {
             return Analysis {
@@ -208,7 +308,14 @@ fn bind_token(stmt: &Statement) -> Option<R<String>> {
         Set::SingleAssignment { scope: None, variable, values, .. } if is_tenant_var(variable) => {
             Some(match values.as_slice() {
                 [Expr::Value(v)] => match &v.value {
-                    Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Ok(s.clone()),
+                    Value::SingleQuotedString(s) => {
+                        note_literal();
+                        Ok(mysql_unescape(s, '\''))
+                    }
+                    Value::DoubleQuotedString(s) => {
+                        note_literal();
+                        Ok(mysql_unescape(s, '"'))
+                    }
                     _ => Err(Refusal::new(Reason::BadBind, "the tenant token must be a string literal")),
                 },
                 _ => Err(Refusal::new(Reason::BadBind, "the tenant token must be a string literal")),
@@ -227,18 +334,54 @@ fn bind_token(stmt: &Statement) -> Option<R<String>> {
     }
 }
 
-/// Session-level SETs are allowed; GLOBAL / PERSIST and role changes are not.
+/// sql_mode flags that change how MySQL reads SQL text, so that the rewriter's
+/// parse would no longer match the server's: NO_BACKSLASH_ESCAPES moves where
+/// strings end, ANSI_QUOTES turns "..." into identifiers (ANSI includes it).
+const LEXICAL_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
+
+fn is_sql_mode(name: &ObjectName) -> bool {
+    let n = name.to_string().to_ascii_lowercase();
+    let n = n.strip_prefix("@@").unwrap_or(&n);
+    let n = n.strip_prefix("session.").or_else(|| n.strip_prefix("local.")).unwrap_or(n);
+    n == "sql_mode"
+}
+
+/// A new sql_mode must be a literal without lexical flags (or DEFAULT).
+fn sql_mode_ok(value: &Expr) -> bool {
+    match value {
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
+                note_literal();
+                let quote = if matches!(v.value, Value::SingleQuotedString(_)) { '\'' } else { '"' };
+                mysql_unescape(s, quote)
+                    .split(',')
+                    .all(|m| !LEXICAL_MODES.iter().any(|l| m.trim().eq_ignore_ascii_case(l)))
+            }
+            _ => false,
+        },
+        Expr::Identifier(i) => i.value.eq_ignore_ascii_case("DEFAULT"),
+        _ => false,
+    }
+}
+
+/// Session-level SETs are allowed; GLOBAL / PERSIST, role changes and sql_mode
+/// flags that change how SQL is read are not.
 fn session_set_ok(set: &Set) -> bool {
-    let var_ok = |scope: &Option<ContextModifier>, name: &ObjectName| {
+    let var_ok = |scope: &Option<ContextModifier>, name: &ObjectName, value: Option<&Expr>| {
         let n = name.to_string().to_ascii_lowercase();
-        !matches!(scope, Some(ContextModifier::Global))
+        let scope_ok = !matches!(scope, Some(ContextModifier::Global))
             && !n.starts_with("@@global.")
-            && !n.starts_with("@@persist")
+            && !n.starts_with("@@persist");
+        scope_ok && (!is_sql_mode(name) || value.is_some_and(sql_mode_ok))
     };
     match set {
-        Set::SingleAssignment { scope, variable, .. } => var_ok(scope, variable),
-        Set::ParenthesizedAssignments { variables, .. } => variables.iter().all(|v| var_ok(&None, v)),
-        Set::MultipleAssignments { assignments } => assignments.iter().all(|a| var_ok(&a.scope, &a.name)),
+        Set::SingleAssignment { scope, variable, values, .. } => {
+            var_ok(scope, variable, if values.len() == 1 { values.first() } else { None })
+        }
+        Set::ParenthesizedAssignments { variables, .. } => variables.iter().all(|v| var_ok(&None, v, None)),
+        Set::MultipleAssignments { assignments } => {
+            assignments.iter().all(|a| var_ok(&a.scope, &a.name, Some(&a.value)))
+        }
         Set::SetNames { .. } | Set::SetNamesDefault {} | Set::SetTimeZone { .. } => true,
         Set::SetTransaction { session, .. } => *session,
         _ => false,
@@ -258,7 +401,11 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
         Statement::Delete(del) => rw.rewrite_delete(del)?,
         Statement::Set(set) => {
             if !session_set_ok(set) {
-                return Err(Refusal::new(Reason::ForbiddenStatement, "only session variables may be set"));
+                return Err(Refusal::new(
+                    Reason::ForbiddenStatement,
+                    "only session variables may be set, and sql_mode only to a literal without \
+                     ANSI, ANSI_QUOTES or NO_BACKSLASH_ESCAPES",
+                ));
             }
             rw.visit_subqueries(set, &Scope::new())?;
         }
@@ -395,7 +542,7 @@ fn ident(s: &str) -> Ident {
 fn tenant_literal(id: &TenantId) -> Expr {
     match id {
         TenantId::Int(n) => Expr::value(Value::Number(n.to_string(), false)),
-        TenantId::Str(s) => Expr::value(Value::SingleQuotedString(s.clone())),
+        TenantId::Str(s) => Expr::value(Value::SingleQuotedString(mysql_escape(s))),
     }
 }
 
@@ -425,6 +572,7 @@ fn and_all(existing: Option<Expr>, preds: Vec<Expr>) -> Option<Expr> {
 
 fn parse_expr(sql: &str) -> R<Expr> {
     Parser::new(&MySqlDialect {})
+        .with_options(options())
         .try_with_sql(sql)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| Refusal::new(Reason::Unsupported, format!("internal: {e}")))
@@ -439,11 +587,16 @@ enum LiteralCheck {
 
 fn check_literal(e: &Expr, id: &TenantId) -> LiteralCheck {
     let Expr::Value(v) = e else { return LiteralCheck::Different };
+    if !matches!(v.value, Value::Placeholder(_)) {
+        note_literal();
+    }
     let equal = match (&v.value, id) {
         (Value::Placeholder(_), _) => return LiteralCheck::Placeholder(v.span.start),
         (Value::Number(n, _), TenantId::Int(t)) => n.parse::<i64>().ok() == Some(*t),
-        (Value::SingleQuotedString(s), TenantId::Int(t)) => s.parse::<i64>().ok() == Some(*t),
-        (Value::SingleQuotedString(s), TenantId::Str(t)) => s == t,
+        (Value::SingleQuotedString(s), TenantId::Int(t)) => mysql_unescape(s, '\'').parse::<i64>().ok() == Some(*t),
+        (Value::DoubleQuotedString(s), TenantId::Int(t)) => mysql_unescape(s, '"').parse::<i64>().ok() == Some(*t),
+        (Value::SingleQuotedString(s), TenantId::Str(t)) => mysql_unescape(s, '\'') == *t,
+        (Value::DoubleQuotedString(s), TenantId::Str(t)) => mysql_unescape(s, '"') == *t,
         _ => false,
     };
     if equal { LiteralCheck::Equal } else { LiteralCheck::Different }
@@ -472,7 +625,7 @@ struct Rewriter<'a> {
 
 impl<'a> Rewriter<'a> {
     fn new(reg: &'a Registry, id: &'a TenantId) -> Self {
-        let dummy = match Parser::parse_sql(&MySqlDialect {}, "SELECT 1").map(|mut v| v.remove(0)) {
+        let dummy = match parse_statements("SELECT 1").map(|mut v| v.remove(0)) {
             Ok(Statement::Query(q)) => *q,
             _ => unreachable!("`SELECT 1` always parses"),
         };
@@ -1116,7 +1269,7 @@ fn wrap_in_derived(f: &mut TableFactor) -> R<()> {
         },
     };
     let sql = format!("SELECT * FROM ({}) AS {outer}", format_args!("SELECT * FROM {f}"));
-    let stmt = Parser::parse_sql(&MySqlDialect {}, &sql)
+    let stmt = parse_statements(&sql)
         .map_err(|e| Refusal::new(Reason::Unsupported, format!("internal: {e}")))?;
     let Some(Statement::Query(q)) = stmt.into_iter().next() else {
         return Err(Refusal::new(Reason::Unsupported, "internal: wrap"));

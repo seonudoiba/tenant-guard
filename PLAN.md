@@ -297,10 +297,22 @@ possible, because a direct column is faster and simpler.
 
 ### 5.6 Plan cache
 
-Key: xxh3 fingerprint of the normalized statement (literals replaced) plus the
-tenant. Value: the rewritten SQL template with literal slots, or the refusal. Most
-application traffic repeats, so most statements skip the parser. The cache is
-cleared when the registry is reloaded.
+Key: the statement's shape, meaning its text with number and string literals
+replaced by slots, plus the tenant kind (integer, string, `*`, `*:ro`) and strict
+mode. The tenant id itself is a slot, so the cache size does not grow with the
+number of tenants. Value: the rewritten SQL cut into a template with literal and
+tenant slots, or the pass or refusal. Most application traffic repeats, so most
+statements skip the parser. The cache is cleared when the registry is reloaded.
+
+A plan is shared only when no decision depended on a literal's value. On a miss,
+the shape is analysed with unique markers in the slots, and the plan is kept only
+if, filled with the real literals, it gives exactly the real analysis. The
+rewriter flags every decision that reads a value (tenant column checks, strict
+mode, the token, `sql_mode`); a flagged shape is stored as uncacheable and always
+analysed in full. Statements with `/*! … */` comments skip the cache. Built in
+`tg-sql/src/cache.rs` (moka, weighted by bytes); a test runs the whole snapshot
+corpus through it with changed literals and compares each result with a full
+analysis.
 
 ---
 
@@ -742,14 +754,3 @@ old key after the longest token lifetime.
 | Maintainer load | Slow fixes | Clear scope (§2.3), good first issues, design partners who contribute |
 | sqlparser upgrades change printed SQL | Snapshot churn, possible bugs | Pin the version; review snapshot diffs on every upgrade |
 
----
-
-## 17. Open questions
-
-1. Is a `string` tenant id (UUID) needed in 0.x, or can it wait until after `int` works?
-2. Should 0.1 ship as observe-only, or wait for enforce (0.4)? This plan says ship early.
-3. Which design partners are available for M6, and which stacks do they use? That
-   decides which framework guides come first.
-4. Is the HMAC token enough, or do users want asymmetric signing (Ed25519) so the
-   proxy holds only a public key?
-5. Should the project live under a personal account or a GitHub organisation from day one?

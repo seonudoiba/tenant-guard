@@ -32,6 +32,8 @@ log_passes = false
 
 [limits]
 max_packet_mb = 64
+# Memory for the plan cache (statement shapes and their rewrites); 0 turns it off.
+plan_cache_mb = 64
 
 [tenancy]
 default_column = "tenant_id"

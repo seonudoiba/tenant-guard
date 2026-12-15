@@ -16,7 +16,7 @@ use tg_protocol::stmt::{
     ParamValue, execute_types, parse_execute_params, parse_prepare_ok, set_statement_id, statement_id, with_types,
 };
 use tg_protocol::{Packet, PacketStream, ProtocolError};
-use tg_sql::{Analysis, Context, Outcome, Reason, Refusal, StatementKind, analyze};
+use tg_sql::{Analysis, CacheResult, Context, Outcome, Reason, Refusal, StatementKind};
 use tokio::net::TcpStream;
 
 use crate::{ProxyError, Shared};
@@ -54,6 +54,8 @@ struct Session<'a> {
     current_db: Option<String>,
     stmts: HashMap<u32, Stmt>,
     next_stmt: u32,
+    /// The plan cache result of the last analysis, for the decision-time metric.
+    last_cache: std::cell::Cell<CacheResult>,
 }
 
 /// What to do with a statement.
@@ -109,6 +111,11 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
             return Err(e.into());
         }
     };
+    if info.status & status::NO_BACKSLASH_ESCAPES != 0 {
+        let msg = "tenant-guard: the server's sql_mode has NO_BACKSLASH_ESCAPES, which tenant-guard does not support";
+        client.write_flush(accepted.next_seq, &err_packet(1105, "HY000", msg)).await?;
+        return Err(ProxyError::NoBackslashEscapes);
+    }
     finish_accept(&mut client, accepted.next_seq).await?;
 
     let mut s = Session {
@@ -123,6 +130,7 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
         current_db: database,
         stmts: HashMap::new(),
         next_stmt: 1,
+        last_cache: std::cell::Cell::new(CacheResult::Disabled),
     };
     s.command_loop().await
 }
@@ -139,6 +147,12 @@ impl Session<'_> {
                 Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e.into()),
             };
+            // Whatever set it (a SET we did not foresee, a stored routine, the
+            // server's global sql_mode), from here on the rewriter's view of string
+            // literals would be wrong. End the session instead.
+            if self.status & status::NO_BACKSLASH_ESCAPES != 0 {
+                return Err(ProxyError::NoBackslashEscapes);
+            }
             let Some(cmd) = p.first() else { return Ok(()) };
             match cmd {
                 com::QUIT => {
@@ -187,7 +201,8 @@ impl Session<'_> {
         let unbound = Tenant::One(UNBOUND);
         let tenant = self.binding.as_ref().map(|b| &b.tenant).unwrap_or(&unbound);
         let ctx = Context { registry: &cfg.registry, tenant, strict: cfg.mode == Mode::Strict };
-        let mut a = analyze(sql, &ctx);
+        let (mut a, how) = self.shared.plan_cache.analyze(sql, &ctx);
+        self.last_cache.set(how);
         if self.binding.is_none() && !matches!(a.outcome, Outcome::Bind { .. } | Outcome::Refuse(_)) {
             // Before a tenant is bound, only statements that touch no table run.
             if !a.tables.is_empty() {
@@ -242,6 +257,15 @@ impl Session<'_> {
         if decision != "pass" || platform || self.shared.audit.logs_passes() {
             self.audit(decision, a.kind, command, &a.tables, reason, detail, Some(sql), rewritten, started);
         }
+        let label = match self.last_cache.get() {
+            CacheResult::Hit => 0,
+            CacheResult::Miss => 1,
+            CacheResult::Uncacheable => 2,
+            CacheResult::Bypass => 3,
+            CacheResult::Disabled => 4,
+        };
+        let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        counters.decision_time[label].observe_us(us);
         (plan, checks)
     }
 

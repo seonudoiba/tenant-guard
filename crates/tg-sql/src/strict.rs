@@ -9,6 +9,7 @@ use sqlparser::ast::{BinaryOperator, Expr, InTarget, Statement, Value, visit_exp
 use tg_policy::{Registry, TenantId};
 
 use crate::refusal::{Reason, Refusal};
+use crate::rewrite::mysql_unescape;
 
 fn column_name(e: &Expr) -> Option<String> {
     match e {
@@ -22,10 +23,13 @@ fn column_name(e: &Expr) -> Option<String> {
 /// `Some(true)` if the literal is a different tenant, `None` if not a literal.
 fn other_tenant(e: &Expr, id: &TenantId) -> Option<bool> {
     let Expr::Value(v) = e else { return None };
+    if !matches!(v.value, Value::Placeholder(_)) {
+        crate::rewrite::note_literal();
+    }
     let same = match (&v.value, id) {
         (Value::Number(n, _), TenantId::Int(t)) => n.parse::<i64>().ok() == Some(*t),
-        (Value::SingleQuotedString(s), TenantId::Int(t)) => s.parse::<i64>().ok() == Some(*t),
-        (Value::SingleQuotedString(s), TenantId::Str(t)) => s == t,
+        (Value::SingleQuotedString(s), TenantId::Int(t)) => mysql_unescape(s, '\'').parse::<i64>().ok() == Some(*t),
+        (Value::SingleQuotedString(s), TenantId::Str(t)) => mysql_unescape(s, '\'') == *t,
         (Value::Placeholder(_), _) => return None,
         _ => false,
     };

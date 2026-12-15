@@ -72,6 +72,9 @@ pub mod status {
     pub const AUTOCOMMIT: u16 = 0x0002;
     pub const MORE_RESULTS_EXISTS: u16 = 0x0008;
     pub const CURSOR_EXISTS: u16 = 0x0040;
+    /// The session's sql_mode has NO_BACKSLASH_ESCAPES: `\\` is an ordinary
+    /// character in strings, so the rewriter's lexer would disagree with MySQL.
+    pub const NO_BACKSLASH_ESCAPES: u16 = 0x0200;
 }
 
 pub mod com {

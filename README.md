@@ -238,6 +238,39 @@ connect to port 3306 directly and skip the protection.
 
 ---
 
+## Performance
+
+Statements of the same shape share one plan: tenant-guard parses and rewrites
+`SELECT … WHERE id = 5` once, and for `id = 6` it only fills the new literal into
+the cached rewrite. A statement whose handling depends on a literal's value (a
+tenant id written in the query, a `sql_mode`, the tenant token) is always analysed
+in full. `plan_cache_mb` under `[limits]` sets the cache size (default 64; 0 turns
+it off).
+
+Measured with PHP mysqli against MySQL 8.0 in Docker on a 4-core Windows laptop,
+3000 runs per statement. The "added" columns are the median per-run difference
+from sending the same statement straight to MySQL:
+
+| Statement | Direct p50 | Through proxy p50 | Added p50 | Added p50, cache off |
+|---|---:|---:|---:|---:|
+| `SELECT 1` | 1715 µs | 1911 µs | 158 µs | 316 µs |
+| Point select | 1770 µs | 2025 µs | 203 µs | 420 µs |
+| Prepared select | 1748 µs | 1916 µs | 124 µs | 141 µs |
+| Join, 20 rows | 2214 µs | 2523 µs | 250 µs | 651 µs |
+| Derived table (`EXISTS` added) | 1937 µs | 2191 µs | 201 µs | 554 µs |
+| Update one row | 1688 µs | 1925 µs | 190 µs | 359 µs |
+
+Most of the added time is the extra network hop. Deciding what to do with a
+statement takes 7–41 µs on a cache hit and 44–241 µs without the cache
+(`cargo run --release -p tg-sql --example decision_time`). Prepared statements
+are analysed once, at prepare time.
+
+Run the measurement yourself with `tests/e2e/bench.sh`. In production, the
+`tg_decision_seconds` histogram (by cache result) and `tg_plan_cache_lookups_total`
+show the same numbers.
+
+---
+
 ## Who it's for
 
 - Teams on **MySQL or MariaDB** with many tenants in **one shared schema**.
@@ -252,6 +285,12 @@ tenants, one database per tenant is simpler.
 signing key can sign any tenant. tenant-guard protects against bugs in the
 application, not against an attacker who controls it. See the threat model in the
 docs.
+
+**SQL that changes how SQL is read is refused.** tenant-guard must read every
+statement the way the server will. So it refuses `sql_mode` values with
+`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES` or `ANSI`, and MariaDB's `/*M! … */`
+executable comments. It also ends any session where the server reports
+`NO_BACKSLASH_ESCAPES`, including one set in the server's global `sql_mode`.
 
 ---
 

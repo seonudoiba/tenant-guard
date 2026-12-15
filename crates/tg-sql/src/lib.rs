@@ -4,10 +4,12 @@
 //! [`Analysis`]: pass it through, forward a rewritten version, bind the session to a
 //! tenant, or refuse it.
 
+pub mod cache;
 mod functions;
 mod refusal;
 mod rewrite;
 mod strict;
 
 pub use refusal::{Reason, Refusal};
+pub use cache::{CacheResult, PlanCache};
 pub use rewrite::{Analysis, Context, Outcome, StatementKind, analyze};
