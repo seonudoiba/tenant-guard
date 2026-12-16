@@ -26,6 +26,7 @@ use sqlparser::tokenizer::Location;
 use tg_policy::{Lookup, Registry, TableKind, Tenant, TenantId};
 
 use crate::functions;
+use crate::sequence;
 use crate::refusal::{Reason, Refusal};
 use crate::strict;
 
@@ -44,6 +45,9 @@ pub struct Context<'a> {
     pub tenant: &'a Tenant,
     /// Refuse statements that filter on a different tenant.
     pub strict: bool,
+    /// The backend is MariaDB: its sequence functions are built in. On MySQL the
+    /// same names would call stored functions.
+    pub mariadb: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +205,8 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
             tables: vec![],
         };
     }
+    let normalized = sequence::normalize(sql);
+    let sql = normalized.as_deref().unwrap_or(sql);
     let mut stmts = match parse_statements(sql) {
         Ok(s) => s,
         Err(e) => {
@@ -232,11 +238,14 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
         return Analysis { kind, outcome, tables: vec![] };
     }
 
-    let tables = relation_keys(&stmt);
+    let mut tables = relation_keys(&stmt);
+    // Sequences count as tables for the audit log and for sessions with no
+    // tenant bound yet.
+    tables.extend(sequence::keys(&stmt));
     let outcome = match ctx.tenant {
         Tenant::All => Outcome::Pass,
         Tenant::AllReadOnly => {
-            if is_read_only(&stmt) {
+            if is_read_only(&stmt) && !sequence::writes(&stmt) {
                 Outcome::Pass
             } else {
                 Outcome::Refuse(Refusal::new(
@@ -250,7 +259,6 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
             Err(r) => Outcome::Refuse(r),
         },
     };
-    let mut tables = tables;
     tables.sort();
     tables.dedup();
     Analysis { kind, outcome, tables }
@@ -447,7 +455,8 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
         },
     }
     rw.audit_relations(stmt)?;
-    check_functions(stmt)?;
+    sequence::check_tenant(stmt, ctx)?;
+    check_functions(stmt, ctx.mariadb)?;
 
     if !rw.changed {
         if !rw.param_checks.is_empty() {
@@ -494,11 +503,14 @@ fn show_tables_ok(ctx: &Context<'_>, non_mysql: bool, o: &ShowStatementOptions) 
 }
 
 /// Only built-in functions may be called: a stored function can read any table.
-fn check_functions(stmt: &Statement) -> R<()> {
+/// On MariaDB the sequence functions are built in (and checked by `sequence`).
+fn check_functions(stmt: &Statement, mariadb: bool) -> R<()> {
     let flow = visit_expressions(stmt, |e| {
         if let Expr::Function(f) = e {
             let ok = match f.name.0.as_slice() {
-                [ObjectNamePart::Identifier(i)] => functions::is_builtin(&i.value),
+                [ObjectNamePart::Identifier(i)] => {
+                    functions::is_builtin(&i.value) || (mariadb && sequence::seq_fn(f).is_some())
+                }
                 _ => false,
             };
             if !ok {

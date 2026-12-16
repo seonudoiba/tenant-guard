@@ -85,6 +85,10 @@ global = ["countries", "currencies", "plans", "migrations"]
 shared = ["sessions", "jobs", "cache"]
 deny = ["platform_users"]
 views_as_tenant = []
+# MariaDB only: sequences tenant sessions may count up with NEXTVAL / NEXT VALUE FOR
+# and read with LASTVAL / PREVIOUS VALUE FOR. One counter for all tenants; SETVAL
+# is refused. Refused on a MySQL backend, where these names call stored functions.
+sequences = []
 
 [tables.column_overrides]
 # legacy_contacts = "org_id"

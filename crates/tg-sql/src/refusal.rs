@@ -24,6 +24,7 @@ pub enum Reason {
     UnhandledRelation,
     BadBind,
     UnknownFunction,
+    UnknownSequence,
     Unsupported,
 }
 
@@ -50,6 +51,7 @@ impl Reason {
             Reason::UnhandledRelation => "unhandled_relation",
             Reason::BadBind => "bad_bind",
             Reason::UnknownFunction => "unknown_function",
+            Reason::UnknownSequence => "unknown_sequence",
             Reason::Unsupported => "unsupported",
         }
     }
@@ -62,6 +64,7 @@ impl Reason {
             | Reason::RootInsertDelete
             | Reason::RootProtectedColumn
             | Reason::UnknownTable
+            | Reason::UnknownSequence
             | Reason::ForeignSchema
             | Reason::SystemSchema
             | Reason::ReadonlyPlatform => (1142, "42000"),

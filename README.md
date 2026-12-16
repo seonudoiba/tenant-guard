@@ -129,6 +129,12 @@ parent_key = "id"
 Use `shared` only for tables whose rows are keyed by something private to the
 request, such as a session id. Never use it for business data.
 
+On MariaDB, list the sequences tenants use as `sequences = ["order_seq"]`.
+Tenant sessions can then call `NEXTVAL(order_seq)`, `NEXT VALUE FOR order_seq`,
+`LASTVAL()` and `PREVIOUS VALUE FOR`. A sequence is one counter for all tenants,
+so `SETVAL` is refused, and so is any sequence not on the list. On a MySQL
+backend these names would call stored functions, so the proxy refuses them there.
+
 ### 2. Fill in the rest of the config
 
 ```toml
@@ -332,9 +338,9 @@ The end-to-end tests run today against MySQL 8 and MariaDB 11.4
 (`TG_BACKEND=mariadb tests/e2e/run.sh`). The clients are PHP mysqli, the `mysql`
 command-line client and the `mariadb` command-line client (`tests/e2e/cli.sh`). In
 a tenant session the command-line clients can run queries, `SHOW TABLES` and piped
-scripts. MariaDB-only syntax the parser does not read is refused, not passed:
-`SET STATEMENT … FOR`, `FOR SYSTEM_TIME`, `TABLE t` and sequence functions such
-as `NEXTVAL()`.
+scripts. Listed MariaDB sequences work (`NEXTVAL`, `NEXT VALUE FOR`, `LASTVAL`).
+MariaDB-only syntax the parser does not read is refused, not passed:
+`SET STATEMENT … FOR`, `FOR SYSTEM_TIME` and `TABLE t`.
 
 ---
 

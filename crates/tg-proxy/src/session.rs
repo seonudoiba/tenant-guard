@@ -57,6 +57,9 @@ struct Session<'a> {
     next_stmt: u32,
     /// The plan cache result of the last analysis, for the decision-time metric.
     last_cache: std::cell::Cell<CacheResult>,
+    /// The backend is MariaDB (from its handshake version), so its sequence
+    /// functions are built in.
+    mariadb: bool,
 }
 
 /// What to do with a statement.
@@ -147,6 +150,7 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
         stmts: HashMap::new(),
         next_stmt: 1,
         last_cache: std::cell::Cell::new(CacheResult::Disabled),
+        mariadb: info.server_version.to_ascii_lowercase().contains("mariadb"),
     };
     s.command_loop().await
 }
@@ -229,7 +233,7 @@ impl Session<'_> {
         let cfg = &self.shared.cfg;
         let unbound = Tenant::One(UNBOUND);
         let tenant = self.binding.as_ref().map(|b| &b.tenant).unwrap_or(&unbound);
-        let ctx = Context { registry: &cfg.registry, tenant, strict: cfg.mode == Mode::Strict };
+        let ctx = Context { registry: &cfg.registry, tenant, strict: cfg.mode == Mode::Strict, mariadb: self.mariadb };
         let (mut a, how) = self.shared.plan_cache.analyze(sql, &ctx);
         self.last_cache.set(how);
         if self.binding.is_none() && !matches!(a.outcome, Outcome::Bind { .. } | Outcome::Refuse(_)) {

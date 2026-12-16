@@ -161,7 +161,7 @@ expected actors (`[policy] platform_actors = ["job:*", "migrate"]`).
 | `COM_RESET_CONNECTION` / `COM_CHANGE_USER` from the client | Clears the tenant and the statement map. |
 | Token expiry | `expiry_mode = "at_bind"` (default) or `"per_statement"`. |
 | No tenant bound yet | Only binding, `COM_PING`, `COM_QUIT` and the driver init queries on the allowlist (`SET NAMES`, `SET autocommit`, `SELECT @@…`, `SHOW VARIABLES LIKE …` and similar, per driver) are accepted. |
-| Statements in a tenant session | Queries and writes (rewritten), session `SET`, transactions, `USE` of a guarded schema, `SHOW VARIABLES` / `STATUS` / `COLLATION` / `CHARSET`, and `SHOW [FULL] TABLES [FROM db] [LIKE …]` for a guarded schema (the table list is the same for every tenant; `WHERE` is refused because it could hold a subquery). Everything else, including DDL, `SHOW COLUMNS` and `SHOW CREATE`, is refused. |
+| Statements in a tenant session | Queries and writes (rewritten), session `SET`, transactions, `USE` of a guarded schema, `SHOW VARIABLES` / `STATUS` / `COLLATION` / `CHARSET`, `SHOW [FULL] TABLES [FROM db] [LIKE …]` for a guarded schema (the table list is the same for every tenant; `WHERE` is refused because it could hold a subquery), and on MariaDB the listed sequences (`NEXTVAL`, `LASTVAL`, `NEXT` / `PREVIOUS VALUE FOR`, not `SETVAL`). Everything else, including DDL, `SHOW COLUMNS` and `SHOW CREATE`, is refused. |
 | Server sql_mode | ANSI_QUOTES has no status flag, so after the backend login (and after `COM_RESET_CONNECTION`, and when a `*` session binds a tenant) the proxy reads `@@SESSION.sql_mode`. A mode that changes how SQL is read (`ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`, or `ANSI`, `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL`, `MAXDB`, which include it) refuses the connection. |
 | Unknown tables | A table not listed in the registry is refused in enforce mode and logged as `unknown_table` in observe mode. |
 
@@ -191,6 +191,12 @@ deny = ["platform_users", "api_keys_platform"]
 
 # Views that read tenant tables. They are treated as tenant tables.
 views_as_tenant = ["v_customer_balances"]
+
+# MariaDB sequences tenants may use: NEXTVAL / NEXT VALUE FOR and LASTVAL /
+# PREVIOUS VALUE FOR. One counter shared by all tenants, so SETVAL is refused in
+# tenant sessions and NEXTVAL / SETVAL in `*:ro` sessions. Allowed only when the
+# backend's handshake says MariaDB: on MySQL these names call stored functions.
+sequences = ["order_seq"]
 
 # The tenants table itself: the tenant is the row's own key.
 # A tenant may read and update only its own row; insert and delete are refused.

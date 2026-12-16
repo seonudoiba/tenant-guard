@@ -1,0 +1,215 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: out
+---
+## tenant 42, MariaDB
+
+SELECT NEXTVAL(order_seq)
+  => PASS  [tables: order_seq]
+
+SELECT LASTVAL(order_seq)
+  => PASS  [tables: order_seq]
+
+SELECT NEXTVAL(app.invoice_seq), nextval(ORDER_SEQ)
+  => PASS  [tables: app.invoice_seq, order_seq]
+
+SELECT NEXT VALUE FOR order_seq
+  => PASS  [tables: order_seq]
+
+SELECT PREVIOUS VALUE FOR app.order_seq
+  => PASS  [tables: app.order_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR order_seq, 5)
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (NEXTVAL(order_seq), 5, 42)  [tables: order_seq, orders]
+
+UPDATE orders SET id = NEXTVAL(order_seq) WHERE id = 1
+  => REWRITE UPDATE orders SET id = NEXTVAL(order_seq) WHERE (id = 1) AND orders.tenant_id = 42  [tables: order_seq, orders]
+
+SELECT NEXTVAL(other_seq)
+  => REFUSE unknown_sequence: `other_seq` is not a listed sequence  [tables: other_seq]
+
+SELECT NEXTVAL(invoice_seq)
+  => REFUSE unknown_sequence: `invoice_seq` is not a listed sequence  [tables: invoice_seq]
+
+SELECT NEXTVAL(mysql.order_seq)
+  => REFUSE unknown_sequence: `mysql.order_seq` is not a listed sequence  [tables: mysql.order_seq]
+
+SELECT NEXTVAL('order_seq')
+  => REFUSE unknown_sequence: `NEXTVAL` must name a sequence: NEXTVAL('order_seq')  [tables: ]
+
+SELECT NEXTVAL(order_seq, 2)
+  => REFUSE unknown_sequence: `NEXTVAL` must name a sequence: NEXTVAL(order_seq, 2)  [tables: ]
+
+SELECT NEXTVAL((SELECT 1))
+  => REFUSE unknown_sequence: `NEXTVAL` must name a sequence: NEXTVAL((SELECT 1))  [tables: ]
+
+SELECT SETVAL(order_seq, 1000)
+  => REFUSE global_write: a tenant session cannot SETVAL `order_seq`, which every tenant shares  [tables: order_seq]
+
+SELECT `NEXTVAL`(order_seq)
+  => REFUSE unknown_function: ``NEXTVAL`` is not a built-in function  [tables: ]
+
+SELECT * FROM order_seq
+  => REFUSE unknown_table: `order_seq` is not in the registry  [tables: order_seq]
+
+SELECT 'NEXT VALUE FOR order_seq'
+  => PASS  [tables: ]
+
+## tenant 42, MySQL
+
+SELECT NEXTVAL(order_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: order_seq]
+
+SELECT LASTVAL(order_seq)
+  => REFUSE unknown_function: `LASTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: order_seq]
+
+SELECT NEXTVAL(app.invoice_seq), nextval(ORDER_SEQ)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: app.invoice_seq, order_seq]
+
+SELECT NEXT VALUE FOR order_seq
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: order_seq]
+
+SELECT PREVIOUS VALUE FOR app.order_seq
+  => REFUSE unknown_function: `LASTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: app.order_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR order_seq, 5)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: order_seq, orders]
+
+UPDATE orders SET id = NEXTVAL(order_seq) WHERE id = 1
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: order_seq, orders]
+
+SELECT NEXTVAL(other_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: other_seq]
+
+SELECT NEXTVAL(invoice_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: invoice_seq]
+
+SELECT NEXTVAL(mysql.order_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: mysql.order_seq]
+
+SELECT NEXTVAL('order_seq')
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: ]
+
+SELECT NEXTVAL(order_seq, 2)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: ]
+
+SELECT NEXTVAL((SELECT 1))
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: ]
+
+SELECT SETVAL(order_seq, 1000)
+  => REFUSE unknown_function: `SETVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: order_seq]
+
+SELECT `NEXTVAL`(order_seq)
+  => REFUSE unknown_function: ``NEXTVAL`` is not a built-in function  [tables: ]
+
+SELECT * FROM order_seq
+  => REFUSE unknown_table: `order_seq` is not in the registry  [tables: order_seq]
+
+SELECT 'NEXT VALUE FOR order_seq'
+  => PASS  [tables: ]
+
+## *:ro, MariaDB
+
+SELECT NEXTVAL(order_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: order_seq]
+
+SELECT LASTVAL(order_seq)
+  => PASS  [tables: order_seq]
+
+SELECT NEXTVAL(app.invoice_seq), nextval(ORDER_SEQ)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: app.invoice_seq, order_seq]
+
+SELECT NEXT VALUE FOR order_seq
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: order_seq]
+
+SELECT PREVIOUS VALUE FOR app.order_seq
+  => PASS  [tables: app.order_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR order_seq, 5)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: order_seq, orders]
+
+UPDATE orders SET id = NEXTVAL(order_seq) WHERE id = 1
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: order_seq, orders]
+
+SELECT NEXTVAL(other_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: other_seq]
+
+SELECT NEXTVAL(invoice_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: invoice_seq]
+
+SELECT NEXTVAL(mysql.order_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: mysql.order_seq]
+
+SELECT NEXTVAL('order_seq')
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: ]
+
+SELECT NEXTVAL(order_seq, 2)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: ]
+
+SELECT NEXTVAL((SELECT 1))
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: ]
+
+SELECT SETVAL(order_seq, 1000)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: order_seq]
+
+SELECT `NEXTVAL`(order_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: ]
+
+SELECT * FROM order_seq
+  => PASS  [tables: order_seq]
+
+SELECT 'NEXT VALUE FOR order_seq'
+  => PASS  [tables: ]
+
+## *, MariaDB
+
+SELECT NEXTVAL(order_seq)
+  => PASS  [tables: order_seq]
+
+SELECT LASTVAL(order_seq)
+  => PASS  [tables: order_seq]
+
+SELECT NEXTVAL(app.invoice_seq), nextval(ORDER_SEQ)
+  => PASS  [tables: app.invoice_seq, order_seq]
+
+SELECT NEXT VALUE FOR order_seq
+  => PASS  [tables: order_seq]
+
+SELECT PREVIOUS VALUE FOR app.order_seq
+  => PASS  [tables: app.order_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR order_seq, 5)
+  => PASS  [tables: order_seq, orders]
+
+UPDATE orders SET id = NEXTVAL(order_seq) WHERE id = 1
+  => PASS  [tables: order_seq, orders]
+
+SELECT NEXTVAL(other_seq)
+  => PASS  [tables: other_seq]
+
+SELECT NEXTVAL(invoice_seq)
+  => PASS  [tables: invoice_seq]
+
+SELECT NEXTVAL(mysql.order_seq)
+  => PASS  [tables: mysql.order_seq]
+
+SELECT NEXTVAL('order_seq')
+  => PASS  [tables: ]
+
+SELECT NEXTVAL(order_seq, 2)
+  => PASS  [tables: ]
+
+SELECT NEXTVAL((SELECT 1))
+  => PASS  [tables: ]
+
+SELECT SETVAL(order_seq, 1000)
+  => PASS  [tables: order_seq]
+
+SELECT `NEXTVAL`(order_seq)
+  => PASS  [tables: ]
+
+SELECT * FROM order_seq
+  => PASS  [tables: order_seq]
+
+SELECT 'NEXT VALUE FOR order_seq'
+  => PASS  [tables: ]

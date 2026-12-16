@@ -92,8 +92,11 @@ pub async fn run(a: DraftArgs) -> anyhow::Result<()> {
     let facts = SchemaFacts {
         tables: tables
             .iter()
+            .filter(|r| text(r, 2) != "SEQUENCE")
             .map(|r| TableInfo { schema: text(r, 0), name: text(r, 1), is_view: text(r, 2) == "VIEW" })
             .collect(),
+        // MariaDB lists sequences in information_schema.TABLES as TABLE_TYPE SEQUENCE.
+        sequences: tables.iter().filter(|r| text(r, 2) == "SEQUENCE").map(|r| (text(r, 0), text(r, 1))).collect(),
         tenant_columns: columns.iter().map(|r| (text(r, 0), text(r, 1), text(r, 2))).collect(),
         foreign_keys: fks
             .iter()

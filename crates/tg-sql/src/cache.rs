@@ -57,6 +57,7 @@ struct Key {
     shape: Arc<str>,
     tenant: TenantShape,
     strict: bool,
+    mariadb: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -154,7 +155,7 @@ impl PlanCache {
             Tenant::One(TenantId::Int(_)) => TenantShape::Int,
             Tenant::One(TenantId::Str(_)) => TenantShape::Str,
         };
-        let key = Key { shape: shape(sql, &lits).into(), tenant: tenant_shape, strict: ctx.strict };
+        let key = Key { shape: shape(sql, &lits).into(), tenant: tenant_shape, strict: ctx.strict, mariadb: ctx.mariadb };
 
         if let Some(entry) = cache.get(&key) {
             return match &*entry {
@@ -389,7 +390,7 @@ mod tests {
 
     fn check(cache: &PlanCache, sql: &str, tenant: &Tenant, strict: bool) -> CacheResult {
         let reg = registry();
-        let ctx = Context { registry: &reg, tenant, strict };
+        let ctx = Context { registry: &reg, tenant, strict, mariadb: false };
         let (a, r) = cache.analyze(sql, &ctx);
         assert_eq!(a, analyze(sql, &ctx), "cache result differs for {sql}");
         r

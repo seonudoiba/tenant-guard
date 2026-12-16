@@ -14,6 +14,7 @@ tenant = ["orders", "customers", "invoices", "app.audit_events"]
 global = ["countries", "plans"]
 shared = ["sessions", "jobs"]
 deny = ["platform_users"]
+sequences = ["order_seq", "app.invoice_seq"]
 
 [tables.column_overrides]
 customers = "org_id"
@@ -39,7 +40,7 @@ fn registry() -> Registry {
 
 fn run_with(cases: &[&str], tenant: &Tenant, strict: bool) -> String {
     let reg = registry();
-    let ctx = Context { registry: &reg, tenant, strict };
+    let ctx = Context { registry: &reg, tenant, strict, mariadb: false };
     let mut out = String::new();
     for sql in cases {
         let a = analyze(sql, &ctx);
@@ -248,7 +249,7 @@ fn string_tenant_ids() {
     let reg = REGISTRY.replace("databases = [\"app\"]", "databases = [\"app\"]\nid_type = \"string\"");
     let reg = Registry::from_toml(&reg).expect("registry");
     let tenant = Tenant::One(TenantId::Str("acme'; DROP TABLE x; --".into()));
-    let ctx = Context { registry: &reg, tenant: &tenant, strict: false };
+    let ctx = Context { registry: &reg, tenant: &tenant, strict: false, mariadb: false };
     let a = analyze("SELECT * FROM orders", &ctx);
     insta::assert_debug_snapshot!(a.outcome);
 }
@@ -337,7 +338,7 @@ fn plan_cache_agrees_with_full_analysis() {
     let mut hits = 0;
     for strict in [false, true] {
         for tenant in &tenants {
-            let ctx = Context { registry: &reg, tenant, strict };
+            let ctx = Context { registry: &reg, tenant, strict, mariadb: false };
             for sql in &corpus {
                 for s in [sql.clone(), mutate(sql), mutate(&mutate(sql))] {
                     let (got, how) = cache.analyze(&s, &ctx);
@@ -384,4 +385,49 @@ fn lexical_sql_modes() {
     assert_eq!(lexical_sql_mode("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"), None);
     assert_eq!(lexical_sql_mode("PIPES_AS_CONCAT"), None);
     assert_eq!(lexical_sql_mode(""), None);
+}
+
+#[test]
+fn sequences() {
+    let reg = registry();
+    let cases = [
+        "SELECT NEXTVAL(order_seq)",
+        "SELECT LASTVAL(order_seq)",
+        "SELECT NEXTVAL(app.invoice_seq), nextval(ORDER_SEQ)",
+        "SELECT NEXT VALUE FOR order_seq",
+        "SELECT PREVIOUS VALUE FOR app.order_seq",
+        "INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR order_seq, 5)",
+        "UPDATE orders SET id = NEXTVAL(order_seq) WHERE id = 1",
+        "SELECT NEXTVAL(other_seq)",
+        "SELECT NEXTVAL(invoice_seq)",
+        "SELECT NEXTVAL(mysql.order_seq)",
+        "SELECT NEXTVAL('order_seq')",
+        "SELECT NEXTVAL(order_seq, 2)",
+        "SELECT NEXTVAL((SELECT 1))",
+        "SELECT SETVAL(order_seq, 1000)",
+        "SELECT `NEXTVAL`(order_seq)",
+        "SELECT * FROM order_seq",
+        "SELECT 'NEXT VALUE FOR order_seq'",
+    ];
+    let mut out = String::new();
+    for (label, tenant, mariadb) in [
+        ("tenant 42, MariaDB", Tenant::One(TenantId::Int(42)), true),
+        ("tenant 42, MySQL", Tenant::One(TenantId::Int(42)), false),
+        ("*:ro, MariaDB", Tenant::AllReadOnly, true),
+        ("*, MariaDB", Tenant::All, true),
+    ] {
+        out.push_str(&format!("## {label}\n\n"));
+        let ctx = Context { registry: &reg, tenant: &tenant, strict: false, mariadb };
+        for sql in cases {
+            let a = analyze(sql, &ctx);
+            let result = match a.outcome {
+                Outcome::Pass => "PASS".to_owned(),
+                Outcome::Rewrite { sql, .. } => format!("REWRITE {sql}"),
+                Outcome::Refuse(r) => format!("REFUSE {}: {}", r.reason.code(), r.detail),
+                Outcome::Bind { .. } => "BIND".to_owned(),
+            };
+            out.push_str(&format!("{sql}\n  => {result}  [tables: {}]\n\n", a.tables.join(", ")));
+        }
+    }
+    insta::assert_snapshot!(out);
 }

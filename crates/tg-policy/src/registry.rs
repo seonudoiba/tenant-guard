@@ -21,6 +21,8 @@ pub enum RegistryError {
     PatternNotAllowed(String),
     #[error("`databases` must name at least one schema")]
     NoDatabases,
+    #[error("sequence `{0}` is in a schema not listed in `databases`")]
+    SequenceSchema(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -66,6 +68,11 @@ pub struct TablesConfig {
     pub deny: Vec<String>,
     #[serde(default)]
     pub views_as_tenant: Vec<String>,
+    /// MariaDB sequences tenant sessions may use with NEXTVAL / LASTVAL (and
+    /// NEXT / PREVIOUS VALUE FOR): `name` or `schema.name`. One counter shared by
+    /// every tenant, like a global table that can only be counted up.
+    #[serde(default)]
+    pub sequences: Vec<String>,
     #[serde(default)]
     pub column_overrides: HashMap<String, String>,
     pub root: Option<RootConfig>,
@@ -151,6 +158,8 @@ pub struct Registry {
     exact: HashMap<String, TableKind>,
     /// Prefix patterns from entries ending in `*`, with their kind.
     patterns: Vec<(String, TableKind)>,
+    /// Sequences: `name` (any guarded schema) or `schema.name`.
+    sequences: HashSet<String>,
 }
 
 fn norm(s: &str) -> String {
@@ -173,6 +182,7 @@ impl Registry {
             databases: cfg.tenancy.databases.iter().map(|d| norm(d)).collect(),
             exact: HashMap::new(),
             patterns: Vec::new(),
+            sequences: HashSet::new(),
         };
         let t = &cfg.tables;
         let column_for = |name: &str| {
@@ -215,6 +225,20 @@ impl Registry {
         }
         for name in &t.deny {
             reg.insert(name, TableKind::Deny, true)?;
+        }
+        for name in &t.sequences {
+            let key = norm(name);
+            if key.contains('*') {
+                return Err(RegistryError::PatternNotAllowed(name.to_owned()));
+            }
+            if let Some((schema, _)) = key.split_once('.') {
+                if !reg.databases.contains(schema) {
+                    return Err(RegistryError::SequenceSchema(name.to_owned()));
+                }
+            }
+            if !reg.sequences.insert(key) {
+                return Err(RegistryError::Duplicate(name.to_owned()));
+            }
         }
         reg.check_derived()?;
         Ok(reg)
@@ -267,6 +291,20 @@ impl Registry {
     /// Whether `schema` is one the proxy guards.
     pub fn guards_schema(&self, schema: &str) -> bool {
         self.databases.contains(&norm(schema))
+    }
+
+    /// Whether `name` (with `schema` as written, if any) is a listed sequence in a
+    /// guarded schema.
+    pub fn is_sequence(&self, schema: Option<&str>, name: &str) -> bool {
+        let name = norm(name);
+        match schema {
+            Some(s) => {
+                let s = norm(s);
+                self.databases.contains(&s)
+                    && (self.sequences.contains(&format!("{s}.{name}")) || self.sequences.contains(&name))
+            }
+            None => self.sequences.contains(&name),
+        }
     }
 
     /// Looks up a table. `schema` is the qualifier as written, if any.

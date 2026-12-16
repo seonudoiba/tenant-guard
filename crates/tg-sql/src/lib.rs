@@ -8,6 +8,7 @@ pub mod cache;
 mod functions;
 mod refusal;
 mod rewrite;
+mod sequence;
 mod strict;
 
 pub use refusal::{Reason, Refusal};

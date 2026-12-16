@@ -54,7 +54,7 @@ fn percentile(sorted: &[u64], p: f64) -> f64 {
 fn main() {
     let reg = Registry::from_toml(REGISTRY).expect("registry");
     let tenant = Tenant::One(TenantId::Int(42));
-    let ctx = Context { registry: &reg, tenant: &tenant, strict: false };
+    let ctx = Context { registry: &reg, tenant: &tenant, strict: false, mariadb: false };
 
     println!("{N} calls each, times in microseconds\n");
     println!("{:<22} {:>9} {:>9} {:>9} {:>9}  {:>7}", "statement", "full p50", "full p99", "hit p50", "hit p99", "speedup");

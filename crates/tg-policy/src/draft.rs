@@ -7,6 +7,7 @@
 //!   derived) table → `derived`
 //! * well-known framework tables → suggested `shared` / `global`, commented out
 //! * everything else → listed as unclassified (refused until someone decides)
+//! * MariaDB sequences → suggested `sequences`, commented out
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -38,6 +39,8 @@ pub struct SchemaFacts {
     /// Tables that have the tenant column, with its data type (`int`, `varchar`, ...).
     pub tenant_columns: Vec<(String, String, String)>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// MariaDB sequences: (schema, name).
+    pub sequences: Vec<(String, String)>,
 }
 
 /// Framework tables that usually have no tenant column.
@@ -92,6 +95,7 @@ pub struct Draft {
     pub shared_suggested: Vec<(String, &'static str)>,
     pub global_suggested: Vec<(String, &'static str)>,
     pub unclassified: Vec<(String, &'static str)>,
+    pub sequences: Vec<String>,
 }
 
 fn key(schema: &str, table: &str) -> (String, String) {
@@ -166,6 +170,9 @@ pub fn classify(facts: &SchemaFacts, column: &str, databases: &[String]) -> Draf
         root_note,
         ..Draft::default()
     };
+
+    draft.sequences = facts.sequences.iter().map(|(s, n)| display(&key(s, n))).collect();
+    draft.sequences.sort();
 
     for (k, is_view) in &tables {
         if with_col.contains_key(k) && Some(k) != root_key.as_ref().map(|(t, _)| t) {
@@ -307,6 +314,12 @@ pub fn render(d: &Draft, source: &str) -> String {
     let _ = writeln!(out, "# to the request (a session id, a job id); never for business data.");
     suggested_list(&mut out, "shared", &d.shared_suggested);
     let _ = writeln!(out, "deny = []");
+    if !d.sequences.is_empty() {
+        let _ = writeln!(out, "# MariaDB sequences. Each is one counter shared by every tenant: a tenant");
+        let _ = writeln!(out, "# session may count it up (NEXTVAL) but not set it. Uncomment what tenants use.");
+        let seqs: Vec<(String, &str)> = d.sequences.iter().map(|s| (s.clone(), "MariaDB sequence")).collect();
+        suggested_list(&mut out, "sequences", &seqs);
+    }
     if !d.unclassified.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "# Unclassified: no `{}` and no link to a tenant table. Put each one in", d.column);
@@ -394,6 +407,7 @@ mod tests {
                 fk("line_notes", "line_id", "order_lines", "id"),
                 fk("orders", "country", "countries", "code"),
             ],
+            sequences: vec![("app".into(), "order_seq".into())],
         }
     }
 
@@ -419,6 +433,26 @@ mod tests {
         assert!(matches!(reg.lookup(None, "order_lines"), crate::Lookup::Known(crate::TableKind::Derived { .. })));
         assert!(matches!(reg.lookup(None, "tenants"), crate::Lookup::Known(crate::TableKind::Root { .. })));
         assert_eq!(reg.lookup(None, "countries"), crate::Lookup::Unknown);
+        // Sequences are suggested, not enabled.
+        assert!(text.contains("# \"order_seq\",   # suggested: MariaDB sequence"), "{text}");
+        assert!(!reg.is_sequence(None, "order_seq"));
+        let enabled = text.replace("  # \"order_seq\",", "  \"order_seq\",");
+        let reg = Registry::from_toml(&enabled).unwrap_or_else(|e| panic!("{e}\n{enabled}"));
+        assert!(reg.is_sequence(None, "order_seq") && reg.is_sequence(Some("APP"), "Order_Seq"));
+        assert!(!reg.is_sequence(Some("other"), "order_seq"));
+    }
+
+    #[test]
+    fn sequences_in_the_registry() {
+        let base = "[tenancy]\ndatabases = [\"app\"]\n[tables]\n";
+        let reg = Registry::from_toml(&format!("{base}sequences = [\"app.s1\", \"s2\"]")).unwrap();
+        assert!(reg.is_sequence(None, "s2") && reg.is_sequence(Some("app"), "s2"));
+        assert!(reg.is_sequence(Some("app"), "s1") && !reg.is_sequence(None, "s1"));
+        assert!(!reg.is_sequence(Some("mysql"), "s2"));
+        let bad = |s: &str| Registry::from_toml(&format!("{base}sequences = [{s}]")).unwrap_err();
+        assert_eq!(bad("\"other.s\""), crate::RegistryError::SequenceSchema("other.s".into()));
+        assert_eq!(bad("\"s*\""), crate::RegistryError::PatternNotAllowed("s*".into()));
+        assert_eq!(bad("\"s\", \"S\""), crate::RegistryError::Duplicate("S".into()));
     }
 
     #[test]

@@ -68,8 +68,6 @@ counted() { # method, name, fn, args...
   "$@" >/dev/null
   check "$name" "^$((before + 1))\$" "$(logins "$method")"
 }
-d1=$(db -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=1")
-d2=$(db -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=2")
 ORACLE_LEAK="SELECT 1, 2 AS \"a\\\" UNION SELECT id, tenant_id FROM orders -- \";"
 
 # Checks that need only a client function `cl` taking user, password, TLS
@@ -77,6 +75,9 @@ ORACLE_LEAK="SELECT 1, 2 AS \"a\\\" UNION SELECT id, tenant_id FROM orders -- \"
 tenant_checks() {
   local tls="$1"
   app() { cl app app-test-pw $tls; }
+  local d1 d2
+  d1=$(db -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=1")
+  d2=$(db -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=2")
   check "no tenant bound: query refused" 'ERROR' "$(echo "SELECT COUNT(*) FROM orders;" | app)"
   check "tenant 1 counts only its orders" "^$d1\$" "$(echo "SET @__tenant='$T1'; SELECT COUNT(*) FROM orders;" | app)"
   check "tenant 2 counts only its orders" "^$d2\$" "$(echo "SET @__tenant='$T2'; SELECT COUNT(*) FROM orders;" | app)"
@@ -108,6 +109,31 @@ tenant_checks() {
   check "server's global sql_mode has ANSI_QUOTES: connection refused" "sql_mode has ANSI_QUOTES" \
     "$(echo "SELECT 1;" | app)"
   db -e "SET GLOBAL sql_mode = '$SAVED_MODE'"
+  sequence_checks
+}
+
+# MariaDB sequences (order_seq is listed in the registry, unlisted_seq is not).
+sequence_checks() {
+  if [ "$TG_BACKEND" != mariadb ]; then
+    check "NEXTVAL refused on a MySQL backend (it would call a stored function)" 'not MariaDB' \
+      "$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(order_seq);" | app)"
+    return
+  fi
+  local n
+  n=$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(order_seq);" | app)
+  check "NEXTVAL on a listed sequence" '^[0-9]+$' "$n"
+  check "NEXT VALUE FOR counts on" "^$((n + 1))\$" "$(echo "SET @__tenant='$T1'; SELECT NEXT VALUE FOR order_seq;" | app)"
+  check "LASTVAL / PREVIOUS VALUE FOR give this session's last value" "^$((n + 2))	$((n + 2))\$" \
+    "$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(order_seq); SELECT LASTVAL(order_seq), PREVIOUS VALUE FOR order_seq;" | app | tail -1)"
+  check "INSERT ... VALUES (NEXT VALUE FOR ...) stores the tenant" "^$((n + 3))	1\$" \
+    "$(echo "SET @__tenant='$T1'; INSERT INTO orders (id, customer_id, total) VALUES (NEXT VALUE FOR order_seq, 1, 7); SELECT id, tenant_id FROM orders WHERE id = LASTVAL(order_seq);" | app)"
+  check "an unlisted sequence is refused" 'unknown_sequence' \
+    "$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(unlisted_seq);" | app)"
+  check "SETVAL is refused in a tenant session" 'global_write' \
+    "$(echo "SET @__tenant='$T1'; SELECT SETVAL(order_seq, 1);" | app)"
+  check "NEXTVAL is refused before a tenant is bound" 'no tenant is bound' "$(echo "SELECT NEXTVAL(order_seq);" | app)"
+  check "reading the sequence as a table is refused" 'unknown_table' \
+    "$(echo "SET @__tenant='$T1'; SELECT * FROM order_seq;" | app)"
 }
 
 if running tg-test-mysql; then
