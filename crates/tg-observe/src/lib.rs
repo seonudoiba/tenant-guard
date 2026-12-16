@@ -122,6 +122,8 @@ pub struct Counters {
     pub connections_active: AtomicU64,
     /// Client connections that switched to TLS.
     pub connections_tls: AtomicU64,
+    /// Successful logins by method, in LOGIN_LABELS order.
+    pub logins: [AtomicU64; LOGIN_LABELS.len()],
     pub statements_pass: AtomicU64,
     pub statements_rewrite: AtomicU64,
     pub statements_refuse: AtomicU64,
@@ -135,6 +137,9 @@ pub struct Counters {
     /// cache result: parsing, rewriting, policy and the audit line.
     pub decision_time: [Histogram; DECISION_LABELS.len()],
 }
+
+/// Login methods, the label of `tg_logins_total`.
+pub const LOGIN_LABELS: [&str; 4] = ["native", "sha2_fast", "sha2_full_tls", "sha2_full_rsa"];
 
 /// Plan cache results, the label of `tg_decision_seconds`.
 pub const DECISION_LABELS: [&str; 5] = ["hit", "miss", "uncacheable", "bypass", "disabled"];
@@ -191,6 +196,12 @@ impl Counters {
         line("tg_connections_total", "counter", "Client connections accepted.", format!("tg_connections_total {}\n", g(&self.connections_total)));
         line("tg_connections_active", "gauge", "Client connections open.", format!("tg_connections_active {}\n", g(&self.connections_active)));
         line("tg_connections_tls_total", "counter", "Client connections that used TLS.", format!("tg_connections_tls_total {}\n", g(&self.connections_tls)));
+        let body: String = LOGIN_LABELS
+            .iter()
+            .zip(&self.logins)
+            .map(|(l, c)| format!("tg_logins_total{{method=\"{l}\"}} {}\n", g(c)))
+            .collect();
+        line("tg_logins_total", "counter", "Successful client logins by method.", body);
         line(
             "tg_statements_total",
             "counter",

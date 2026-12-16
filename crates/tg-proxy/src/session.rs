@@ -76,6 +76,9 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
     if accepted.tls {
         Counters::inc(&shared.counters.connections_tls);
     }
+    if let Some(i) = tg_observe::LOGIN_LABELS.iter().position(|l| *l == accepted.login.as_str()) {
+        Counters::inc(&shared.counters.logins[i]);
+    }
 
     let database = accepted.handshake.database.clone().or_else(|| cfg.default_database.clone());
     if let Some(db) = &database {

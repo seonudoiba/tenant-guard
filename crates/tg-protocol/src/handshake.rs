@@ -199,8 +199,18 @@ impl ClientHandshake {
 pub struct Credentials {
     /// `mysql_native_password`: `*` and 40 hex digits.
     pub native: Option<String>,
-    /// `caching_sha2_password`: `SHA256(SHA256(pw))`.
-    pub caching_sha2: Option<[u8; 32]>,
+    pub caching_sha2: Option<Sha2Secret>,
+}
+
+/// A stored `caching_sha2_password` secret.
+#[derive(Debug, Clone)]
+pub enum Sha2Secret {
+    /// `SHA256(SHA256(pw))`: every login takes the fast path.
+    Digest([u8; 32]),
+    /// MySQL's salted form: the first login after a start needs full
+    /// authentication (the password over TLS, or RSA-encrypted); after that the
+    /// digest is cached in memory and logins take the fast path.
+    Salted(auth::SaltedSha2),
 }
 
 impl Credentials {
@@ -226,6 +236,20 @@ pub trait UserStore {
     fn greeting_plugin(&self) -> &'static str {
         NATIVE
     }
+
+    /// `SHA256(SHA256(pw))` remembered from an earlier full authentication.
+    fn cached_digest(&self, _user: &str) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Remembers `SHA256(SHA256(pw))` after a successful full authentication.
+    fn remember_digest(&self, _user: &str, _digest: [u8; 32]) {}
+
+    /// Key for full authentication without TLS. Without one, such clients must
+    /// use TLS.
+    fn rsa_key(&self) -> Option<&auth::ServerRsaKey> {
+        None
+    }
 }
 
 /// The result of a successful client handshake.
@@ -238,6 +262,30 @@ pub struct AcceptedClient {
     pub next_seq: u8,
     /// The client switched to TLS.
     pub tls: bool,
+    pub login: LoginMethod,
+}
+
+/// How a client proved its password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    Native,
+    /// caching_sha2_password fast path (scramble).
+    Sha2Fast,
+    /// caching_sha2_password full authentication over TLS.
+    Sha2FullTls,
+    /// caching_sha2_password full authentication with the RSA key.
+    Sha2FullRsa,
+}
+
+impl LoginMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoginMethod::Native => "native",
+            LoginMethod::Sha2Fast => "sha2_fast",
+            LoginMethod::Sha2FullTls => "sha2_full_tls",
+            LoginMethod::Sha2FullRsa => "sha2_full_rsa",
+        }
+    }
 }
 
 /// TLS for clients of the proxy.
@@ -323,21 +371,93 @@ where
         plugin = target;
     }
 
-    let ok = match (&creds, plugin) {
-        (Some(Credentials { native: Some(hash), .. }), NATIVE) => auth::native_verify(hash, &nonce, &response)?,
-        (Some(Credentials { caching_sha2: Some(h), .. }), CACHING_SHA2) => auth::caching_sha2_verify(h, &nonce, &response),
+    let mut method = LoginMethod::Native;
+    let ok = match plugin {
+        NATIVE => match &creds {
+            Some(Credentials { native: Some(hash), .. }) => auth::native_verify(hash, &nonce, &response)?,
+            _ => false,
+        },
+        CACHING_SHA2 => {
+            let secret = creds.as_ref().and_then(|c| c.caching_sha2.as_ref());
+            let digest = match secret {
+                Some(Sha2Secret::Digest(d)) => Some(*d),
+                Some(Sha2Secret::Salted(_)) => users.cached_digest(&client.username),
+                None => None,
+            };
+            if digest.is_some_and(|d| auth::caching_sha2_verify(&d, &nonce, &response)) {
+                // AuthMoreData "fast auth success"; the OK follows.
+                seq = io.write_flush(seq, &[0x01, 0x03]).await?;
+                method = LoginMethod::Sha2Fast;
+                true
+            } else {
+                method = if io.is_tls() { LoginMethod::Sha2FullTls } else { LoginMethod::Sha2FullRsa };
+                // As MySQL: anything else (a cold cache, a wrong password, an
+                // unknown user) goes to full authentication, so the answer
+                // never tells which users exist.
+                let (password, next) = full_auth(io, users, &nonce, seq).await?;
+                seq = next;
+                let ok = match (secret, &password) {
+                    (Some(Sha2Secret::Digest(d)), Some(pw)) => auth::sha2_digest(pw) == *d,
+                    (Some(Sha2Secret::Salted(h)), Some(pw)) => h.verify(pw),
+                    _ => false,
+                };
+                if let (true, Some(pw)) = (ok, &password) {
+                    users.remember_digest(&client.username, auth::sha2_digest(pw));
+                }
+                ok
+            }
+        }
         _ => false,
     };
-    if ok && plugin == CACHING_SHA2 {
-        // AuthMoreData "fast auth success"; the OK follows.
-        seq = io.write_flush(seq, &[0x01, 0x03]).await?;
-    }
     if !ok {
         let msg = format!("Access denied for user '{}' (tenant-guard)", client.username);
         io.write_flush(seq, &err_packet(1045, "28000", &msg)).await?;
         return Err(ProtocolError::Auth(format!("bad credentials for `{}`", client.username)));
     }
-    Ok(AcceptedClient { handshake: client, capabilities: capabilities & !cap::SSL, next_seq: seq, tls: io.is_tls() })
+    Ok(AcceptedClient {
+        handshake: client,
+        capabilities: capabilities & !cap::SSL,
+        next_seq: seq,
+        tls: io.is_tls(),
+        login: method,
+    })
+}
+
+/// `caching_sha2_password` full authentication, server side: ask for the
+/// password, which comes in clear over TLS, or encrypted with our RSA key (sent
+/// first if the client asks for it). Returns the password, if one was read, and
+/// the next sequence id.
+async fn full_auth<S, U>(
+    io: &mut PacketStream<Stream<S>>,
+    users: &U,
+    nonce: &[u8],
+    seq: u8,
+) -> Result<(Option<Vec<u8>>, u8)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: UserStore + ?Sized,
+{
+    io.write_flush(seq, &[0x01, 0x04]).await?;
+    let mut p = io.read().await?;
+    if io.is_tls() {
+        let mut pw = p.payload;
+        if pw.last() == Some(&0) {
+            pw.pop();
+        }
+        return Ok((Some(pw), p.seq.wrapping_add(1)));
+    }
+    let Some(key) = users.rsa_key() else {
+        return Ok((None, p.seq.wrapping_add(1)));
+    };
+    if p.payload == [0x02] {
+        // The client asks for the public key.
+        let mut b = Vec::with_capacity(key.public_pem().len() + 1);
+        b.push(0x01);
+        b.extend_from_slice(key.public_pem().as_bytes());
+        io.write_flush(p.seq.wrapping_add(1), &b).await?;
+        p = io.read().await?;
+    }
+    Ok((key.decrypt_password(&p.payload, nonce), p.seq.wrapping_add(1)))
 }
 
 /// Sends the OK that ends a successful client handshake.
@@ -454,6 +574,9 @@ pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
                     io.write_flush(seq, &[0x02]).await?;
                     let key = io.read().await?;
                     let seq = key.seq.wrapping_add(1);
+                    if key.is_err() {
+                        return Err(parse_err(&key.payload)?.into());
+                    }
                     if key.first() != Some(0x01) {
                         return Err(ProtocolError::Auth("expected the server's public key".into()));
                     }
@@ -479,28 +602,69 @@ mod tests {
         }
     }
 
-    /// `both` has both hashes, `old` only native, `new` only caching_sha2.
-    struct Mixed(&'static str);
+    /// `both` has both hashes, `old` only native, `new` only a caching_sha2
+    /// digest, `salted` MySQL's salted caching_sha2 form. All use "pw".
+    struct Mixed {
+        greeting: &'static str,
+        rsa: Option<&'static auth::ServerRsaKey>,
+        cache: std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>,
+        remembered: std::sync::atomic::AtomicUsize,
+    }
+
+    fn rsa() -> &'static auth::ServerRsaKey {
+        static KEY: std::sync::OnceLock<auth::ServerRsaKey> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| auth::ServerRsaKey::generate().unwrap())
+    }
+
+    fn salted() -> &'static auth::SaltedSha2 {
+        static H: std::sync::OnceLock<auth::SaltedSha2> = std::sync::OnceLock::new();
+        H.get_or_init(|| auth::SaltedSha2::new("pw"))
+    }
+
+    impl Mixed {
+        fn new(greeting: &'static str, rsa: Option<&'static auth::ServerRsaKey>) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Mixed { greeting, rsa, cache: Default::default(), remembered: Default::default() })
+        }
+        fn remembered(&self) -> usize {
+            self.remembered.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
     impl UserStore for Mixed {
         fn credentials(&self, user: &str) -> Option<Credentials> {
-            let sha2 = || auth::parse_caching_sha2_hash(&auth::caching_sha2_hash("pw")).ok();
+            let digest = || Some(Sha2Secret::Digest(auth::sha2_digest(b"pw")));
             match user {
-                "both" => Some(Credentials { native: Some(auth::native_hash("pw")), caching_sha2: sha2() }),
+                "both" => Some(Credentials { native: Some(auth::native_hash("pw")), caching_sha2: digest() }),
                 "old" => Some(Credentials { native: Some(auth::native_hash("pw")), caching_sha2: None }),
-                "new" => Some(Credentials { native: None, caching_sha2: sha2() }),
+                "new" => Some(Credentials { native: None, caching_sha2: digest() }),
+                "salted" => Some(Credentials { native: None, caching_sha2: Some(Sha2Secret::Salted(salted().clone())) }),
                 _ => None,
             }
         }
         fn greeting_plugin(&self) -> &'static str {
-            self.0
+            self.greeting
+        }
+        fn cached_digest(&self, user: &str) -> Option<[u8; 32]> {
+            self.cache.lock().unwrap().get(user).copied()
+        }
+        fn remember_digest(&self, user: &str, digest: [u8; 32]) {
+            self.remembered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.cache.lock().unwrap().insert(user.to_owned(), digest);
+        }
+        fn rsa_key(&self) -> Option<&auth::ServerRsaKey> {
+            self.rsa
         }
     }
 
-    async fn login_as(greeting: &'static str, user: &'static str, password: &'static str) -> Result<()> {
+    async fn login_with(
+        store: std::sync::Arc<Mixed>,
+        user: &'static str,
+        password: &'static str,
+    ) -> Result<()> {
         let (a, b) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(async move {
             let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
-            let acc = accept_client(&mut io, &Mixed(greeting), 1, "8.4.0", cap::OFFERED, None).await?;
+            let acc = accept_client(&mut io, &*store, 1, "8.4.0", cap::OFFERED, None).await?;
             finish_accept(&mut io, acc.next_seq).await
         });
         let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
@@ -520,10 +684,46 @@ mod tests {
         r
     }
 
+    async fn login_as(greeting: &'static str, user: &'static str, password: &'static str) -> Result<()> {
+        login_with(Mixed::new(greeting, Some(rsa())), user, password).await
+    }
+
+    fn denied(r: Result<()>) -> bool {
+        matches!(r, Err(ProtocolError::Server { code: 1045, .. }))
+    }
+
+    #[tokio::test]
+    async fn salted_full_auth_then_fast_path() {
+        let store = Mixed::new(CACHING_SHA2, Some(rsa()));
+        // Wrong password: full authentication, refused, nothing cached.
+        assert!(denied(login_with(store.clone(), "salted", "wrong").await));
+        assert_eq!(store.remembered(), 0);
+        // First good login: full authentication with the RSA key, then cached.
+        login_with(store.clone(), "salted", "pw").await.unwrap();
+        assert_eq!(store.remembered(), 1);
+        // Later logins take the fast path: nothing new is remembered.
+        login_with(store.clone(), "salted", "pw").await.unwrap();
+        login_with(store.clone(), "salted", "pw").await.unwrap();
+        assert_eq!(store.remembered(), 1);
+        // A wrong password with a warm cache still fails.
+        assert!(denied(login_with(store.clone(), "salted", "wrong").await));
+        // A native greeting switches the client to caching_sha2 and still works.
+        login_with(Mixed::new(NATIVE, Some(rsa())), "salted", "pw").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn salted_without_tls_needs_an_rsa_key() {
+        let store = Mixed::new(CACHING_SHA2, None);
+        assert!(denied(login_with(store.clone(), "salted", "pw").await));
+        assert_eq!(store.remembered(), 0);
+        // A digest user does not need full authentication at all.
+        login_with(store, "new", "pw").await.unwrap();
+    }
+
     #[tokio::test]
     async fn both_plugins_and_switching() {
         for greeting in [CACHING_SHA2, NATIVE] {
-            for user in ["both", "old", "new"] {
+            for user in ["both", "old", "new", "salted"] {
                 login_as(greeting, user, "pw").await.unwrap_or_else(|e| panic!("{user} with {greeting}: {e}"));
                 match login_as(greeting, user, "wrong").await {
                     Err(ProtocolError::Server { code: 1045, .. }) => {}
@@ -698,6 +898,32 @@ mod tests {
         fn connector(c: &Certs, mode: BackendTlsMode, name: &str) -> BackendTls {
             let ca = c.cert();
             backend_tls(&BackendTlsOptions { mode, ca: Some(&ca), client_cert: None, server_name: name }).unwrap()
+        }
+
+        #[tokio::test]
+        async fn salted_full_auth_over_tls_needs_no_rsa_key() {
+            let c = Certs::new("salted");
+            let store = Mixed::new(CACHING_SHA2, None);
+            for (password, ok) in [("wrong", false), ("pw", true), ("pw", true)] {
+                let (a, b) = tokio::io::duplex(1 << 16);
+                let server_store = store.clone();
+                let tls = acceptor(&c, true);
+                let server = tokio::spawn(async move {
+                    let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
+                    let acc = accept_client(&mut io, &*server_store, 1, "8.4.0", cap::OFFERED, Some(&tls)).await?;
+                    finish_accept(&mut io, acc.next_seq).await
+                });
+                let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
+                let backend = connector(&c, BackendTlsMode::VerifyIdentity, "localhost");
+                let login = BackendLogin { user: "salted", password, ..login(Some(&backend)) };
+                let r = connect_backend(&mut io, &login).await;
+                drop(io);
+                let s = server.await.unwrap();
+                assert_eq!(r.is_ok(), ok, "{password}: {r:?}");
+                assert_eq!(s.is_ok(), ok);
+            }
+            // One full authentication (the first good login); the second was fast.
+            assert_eq!(store.remembered(), 1);
         }
 
         #[tokio::test]

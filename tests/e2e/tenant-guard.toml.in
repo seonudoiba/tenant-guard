@@ -17,11 +17,17 @@ database = "app"
 mode = "verify_ca"
 ca = "secrets/mysql-ca.pem"
 
-# `app` logs in with caching_sha2_password; `legacy` only has a native hash, so
-# the proxy switches it to mysql_native_password.
+# `app` and `rsauser` have MySQL's salted caching_sha2 hash: their first login
+# needs full authentication (over TLS, or with the proxy's RSA key), later ones
+# take the fast path. `legacy` only has a native hash, so the proxy switches it
+# to mysql_native_password.
 [[frontend.users]]
 name = "app"
 caching_sha2_hash = "@SHA2@"
+
+[[frontend.users]]
+name = "rsauser"
+caching_sha2_hash = "@SHA2_RSA@"
 
 [[frontend.users]]
 name = "legacy"

@@ -4,13 +4,13 @@
 mod session;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tg_observe::{AuditLog, Counters};
 use tg_policy::{Mode, Registry, TokenKeys};
 use tg_protocol::PacketStream;
-use tg_protocol::auth::{CACHING_SHA2, NATIVE};
+use tg_protocol::auth::{CACHING_SHA2, NATIVE, ServerRsaKey};
 use tg_protocol::handshake::{ClientTls, Credentials, ServerHandshake, UserStore};
 use tg_protocol::tls::{BackendTls, Stream};
 use tg_sql::PlanCache;
@@ -37,19 +37,48 @@ pub struct ProxyConfig {
     pub backend_tls: BackendTls,
 }
 
-/// Frontend users and their password hashes.
-#[derive(Debug, Clone, Default)]
-pub struct Users(pub HashMap<String, Credentials>);
+/// Frontend users, their password hashes, and the caching_sha2_password cache.
+#[derive(Debug, Default)]
+pub struct Users {
+    users: HashMap<String, Credentials>,
+    /// SHA256(SHA256(pw)) for salted users after a full authentication, so later
+    /// logins take the fast path. Cleared when the process restarts.
+    cache: Mutex<HashMap<String, [u8; 32]>>,
+    rsa: Option<ServerRsaKey>,
+}
+
+impl Users {
+    pub fn new(users: HashMap<String, Credentials>, rsa: Option<ServerRsaKey>) -> Self {
+        Users { users, cache: Mutex::default(), rsa }
+    }
+}
 
 impl UserStore for Users {
     fn credentials(&self, user: &str) -> Option<Credentials> {
-        self.0.get(user).cloned()
+        self.users.get(user).cloned()
     }
 
     /// caching_sha2_password once any user has a hash for it, as MySQL 8 does;
     /// users with only a native hash are switched to it.
     fn greeting_plugin(&self) -> &'static str {
-        if self.0.values().any(|c| c.caching_sha2.is_some()) { CACHING_SHA2 } else { NATIVE }
+        if self.users.values().any(|c| c.caching_sha2.is_some()) { CACHING_SHA2 } else { NATIVE }
+    }
+
+    fn cached_digest(&self, user: &str) -> Option<[u8; 32]> {
+        self.cache.lock().ok()?.get(user).copied()
+    }
+
+    fn remember_digest(&self, user: &str, digest: [u8; 32]) {
+        // Only for configured users, so the cache cannot grow past them.
+        if self.users.contains_key(user) {
+            if let Ok(mut c) = self.cache.lock() {
+                c.insert(user.to_owned(), digest);
+            }
+        }
+    }
+
+    fn rsa_key(&self) -> Option<&ServerRsaKey> {
+        self.rsa.as_ref()
     }
 }
 

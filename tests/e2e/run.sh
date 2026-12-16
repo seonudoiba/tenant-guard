@@ -23,11 +23,13 @@ head -c 48 /dev/urandom | base64 > "$WORK/secrets/token.key"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/platform.key"
 printf 'tg-backend-test' > "$WORK/secrets/backend.pass"
 HASH=$(php -r 'echo "*".strtoupper(sha1(sha1("legacy-test-pw", true)));')
-SHA2=$(php -r 'echo hash("sha256", hash("sha256", "app-test-pw", true));')
+salted() { echo "$1" | "$TG" hash-password | sed -n 's/^caching_sha2_hash = "\(.*\)"$/\1/p'; }
+SHA2=$(salted app-test-pw)
+SHA2_RSA=$(salted rsa-test-pw)
 "$HERE/certs.sh" "$WORK"
-sed -e "s/@HASH@/$HASH/" -e "s/@SHA2@/$SHA2/" "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
+sed -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$SHA2|" -e "s|@SHA2_RSA@|$SHA2_RSA|" "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
 # A second proxy that requires TLS from clients.
-sed -e "s/@HASH@/$HASH/" -e "s/@SHA2@/$SHA2/" -e 's/^required = false/required = true/' -e 's/33307/33327/' -e 's/39307/39327/' \
+sed -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$SHA2|" -e "s|@SHA2_RSA@|$SHA2_RSA|" -e 's/^required = false/required = true/' -e 's/33307/33327/' -e 's/39307/39327/' \
   -e 's/audit.jsonl/audit-required.jsonl/' "$HERE/tenant-guard.toml.in" > "$WORK/required.toml"
 
 "$TG" -c "$WORK/tenant-guard.toml" run > "$WORK/proxy.log" 2>&1 &

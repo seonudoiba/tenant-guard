@@ -41,8 +41,25 @@ function rows(mysqli $db, string $sql): ?array {
 function col(?array $rows, string $c): array { return array_map(fn($r) => $r[$c], $rows ?? []); }
 function bind(mysqli $db, string $token): bool { return $db->query("SET @__tenant = '$token'") === true; }
 
+function logins(): array {
+    preg_match_all('/^tg_logins_total\{method="(\w+)"\} (\d+)/m', (string) @file_get_contents('http://127.0.0.1:39307/metrics'), $m);
+    return array_combine($m[1], array_map('intval', $m[2]));
+}
 $db = connect();
 check('connects over TLS, proxy certificate verified (caching_sha2_password)', true);
+check('first salted login used full authentication over TLS', logins()['sha2_full_tls'] === 1, json_encode(logins()));
+$again = connect();
+$l = logins();
+check('next login takes the fast path (digest cached)', $l['sha2_full_tls'] === 1 && $l['sha2_fast'] === 1, json_encode($l));
+$again->close();
+$r = try_connect(null, 33307, $err, 'rsauser', 'wrong');
+check('salted user, wrong password, no TLS: refused', $r === null && str_starts_with((string) $err, '1045'), (string) $err);
+$r = try_connect(null, 33307, $err, 'rsauser', 'rsa-test-pw');
+check('salted user without TLS: full authentication with the RSA key', $r !== null && logins()['sha2_full_rsa'] === 1, $err . ' ' . json_encode(logins()));
+$r?->close();
+$r = try_connect(null, 33307, $err, 'rsauser', 'rsa-test-pw');
+check('...then the fast path', $r !== null && logins()['sha2_fast'] === 2, json_encode(logins()));
+$r?->close();
 $l = try_connect($ca, 33307, $err, 'legacy', 'legacy-test-pw');
 check('native-only user is switched to mysql_native_password', $l !== null, (string) $err);
 $l?->close();

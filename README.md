@@ -152,7 +152,7 @@ ca = "/etc/tenant-guard/mysql-ca.pem"
 
 [[frontend.users]]                # what the app logs in to the proxy with
 name = "app"
-caching_sha2_hash = "…"           # printed by: echo "$APP_PW" | tenant-guard hash-password
+caching_sha2_hash = "$A$005$…"    # printed by: echo "$APP_PW" | tenant-guard hash-password
 
 [token]
 secret_file = "/etc/tenant-guard/token.key"

@@ -34,14 +34,28 @@ mode = "preferred"
 
 # Users the application logs in to the proxy with. `tenant-guard hash-password`
 # reads a password from standard input and prints both lines.
-#   caching_sha2_hash  caching_sha2_password (MySQL 8's default): SHA256(SHA256(pw))
+#   caching_sha2_hash  caching_sha2_password (MySQL 8's default), in MySQL's salted
+#                      form `$A$005$...`. A value from mysql.user also works: copy
+#                      SELECT HEX(authentication_string) (MySQL's salts hold
+#                      control bytes, so use the hex form). With --unsalted:
+#                      64 hex digits of SHA256(SHA256(pw)).
 #   password_hash      mysql_native_password: `*` and 40 hex digits
 # Give one or both. Clients are asked for caching_sha2_password when any user has
 # that hash; a user with only password_hash is switched to mysql_native_password.
+#
+# With a salted hash, the first login of each user after the proxy starts needs
+# full authentication: the password over TLS, or encrypted with the proxy's RSA
+# key. Later logins check a scramble against a digest kept in memory, as MySQL does.
 [[frontend.users]]
 name = "app"
-caching_sha2_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+caching_sha2_hash = "$A$005$replace-me-with-hash-password-output-0000000000000000000000000000"
 # password_hash = "*0000000000000000000000000000000000000000"
+
+# RSA key for full authentication without TLS (clients fetch the public key, or
+# pin it with e.g. MYSQLI_SERVER_PUBLIC_KEY / serverRSAPublicKeyFile). Without it, a
+# key is generated at each start when some user has a salted hash.
+# [frontend]
+# rsa_private_key = "secrets/frontend-rsa.pem"
 
 [token]
 secret_file = "secrets/token.key"              # at least 32 bytes

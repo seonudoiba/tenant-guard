@@ -46,7 +46,12 @@ enum Command {
     },
     /// Print the password hashes for a [[frontend.users]] entry. Reads the
     /// password from standard input, so it stays out of shell history.
-    HashPassword,
+    HashPassword {
+        /// Print SHA256(SHA256(password)) instead of MySQL's salted hash. Every
+        /// login then takes the fast path, but the stored hash has no salt.
+        #[arg(long)]
+        unsalted: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -123,8 +128,8 @@ async fn main() -> anyhow::Result<()> {
     if let Command::Registry { command } = cli.command {
         return registry(command, &cli.config, &base).await;
     }
-    if let Command::HashPassword = cli.command {
-        return hash_password();
+    if let Command::HashPassword { unsalted } = cli.command {
+        return hash_password(unsalted);
     }
     let cfg = Config::load(&cli.config)?;
 
@@ -171,11 +176,11 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Run => run(cfg, &base).await,
-        Command::Registry { .. } | Command::HashPassword => unreachable!("handled above"),
+        Command::Registry { .. } | Command::HashPassword { .. } => unreachable!("handled above"),
     }
 }
 
-fn hash_password() -> anyhow::Result<()> {
+fn hash_password(unsalted: bool) -> anyhow::Result<()> {
     use std::io::{BufRead, IsTerminal};
     if std::io::stdin().is_terminal() {
         eprint!("password (input is shown; pipe it in to hide it): ");
@@ -187,7 +192,13 @@ fn hash_password() -> anyhow::Result<()> {
     if password.is_empty() {
         bail!("empty password");
     }
-    println!("caching_sha2_hash = \"{}\"", tg_protocol::auth::caching_sha2_hash(password));
+    let sha2 = if unsalted {
+        tg_protocol::auth::caching_sha2_hash(password)
+    } else {
+        // Our salts are printable, so the stored form fits in a TOML string.
+        String::from_utf8(tg_protocol::auth::SaltedSha2::new(password).to_bytes())?
+    };
+    println!("caching_sha2_hash = \"{sha2}\"");
     println!("password_hash = \"{}\"   # mysql_native_password, for clients without caching_sha2", tg_protocol::auth::native_hash(password));
     Ok(())
 }
@@ -229,6 +240,7 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
     let registry = cfg.registry()?;
     let keys = cfg.keys(base)?;
     let users = cfg.users()?;
+    let rsa = cfg.rsa_key(base, &users)?;
     let backend_password = cfg.backend_password(base)?;
     let audit = match cfg.audit.path.as_str() {
         "-" => AuditLog::stdout(cfg.audit.log_passes).context("starting the audit writer")?,
@@ -245,7 +257,7 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
         mode: cfg.policy.mode,
         registry,
         keys,
-        users: Users(users),
+        users: Users::new(users, rsa),
         max_packet: cfg.limits.max_packet_mb << 20,
         plan_cache_bytes: cfg.limits.plan_cache_mb << 20,
         client_tls: cfg.client_tls(base)?,

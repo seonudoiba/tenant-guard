@@ -7,8 +7,8 @@ use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use tg_policy::registry::{RegistryConfig, TablesConfig, TenancyConfig};
 use tg_policy::{Mode, Registry, TokenKeys};
-use tg_protocol::auth::parse_caching_sha2_hash;
-use tg_protocol::handshake::{ClientTls, Credentials};
+use tg_protocol::auth::{SaltedSha2, ServerRsaKey, parse_caching_sha2_hash};
+use tg_protocol::handshake::{ClientTls, Credentials, Sha2Secret};
 use tg_protocol::tls::{BackendTls, BackendTlsMode, BackendTlsOptions, TlsAcceptor, backend_tls, server_config};
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +118,10 @@ fn default_backend() -> String {
 pub struct Frontend {
     #[serde(default)]
     pub users: Vec<FrontendUser>,
+    /// PEM RSA private key for caching_sha2_password full authentication without
+    /// TLS. If unset and a user has a salted hash, a key is generated at startup
+    /// (clients that pin the server's public key then need the new one).
+    pub rsa_private_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,7 +130,9 @@ pub struct FrontendUser {
     pub name: String,
     /// `mysql_native_password` hash: `*` and 40 hex digits.
     pub password_hash: Option<String>,
-    /// `caching_sha2_password` hash: SHA256(SHA256(password)), 64 hex digits.
+    /// `caching_sha2_password` hash: MySQL's salted form (`$A$005$...`, or the
+    /// hex of `mysql.user.authentication_string`), or SHA256(SHA256(password)) as
+    /// 64 hex digits.
     pub caching_sha2_hash: Option<String>,
 }
 
@@ -239,10 +245,8 @@ impl Config {
                 }
                 h => h.map(str::to_ascii_uppercase),
             };
-            let caching_sha2 = match u.caching_sha2_hash.as_deref().map(str::trim) {
-                Some(h) => Some(parse_caching_sha2_hash(&h.to_ascii_lowercase()).map_err(|_| {
-                    anyhow::anyhow!("frontend user `{}`: caching_sha2_hash must be 64 hex digits", u.name)
-                })?),
+            let caching_sha2 = match u.caching_sha2_hash.as_deref() {
+                Some(h) => Some(parse_sha2_secret(h).with_context(|| format!("frontend user `{}`", u.name))?),
                 None => None,
             };
             if native.is_none() && caching_sha2.is_none() {
@@ -263,7 +267,43 @@ impl Config {
     }
 }
 
+/// A `caching_sha2_hash` value: `$A$...` as stored by MySQL, the hex of it
+/// (`SELECT HEX(authentication_string)`, with or without `0x`), or 64 hex digits
+/// of SHA256(SHA256(password)).
+fn parse_sha2_secret(value: &str) -> anyhow::Result<Sha2Secret> {
+    let v = value.trim();
+    if v.starts_with("$A$") {
+        return Ok(Sha2Secret::Salted(SaltedSha2::parse(v.as_bytes())?));
+    }
+    let hex = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) || hex.len() % 2 != 0 {
+        bail!("caching_sha2_hash must be $A$..., its hex form, or 64 hex digits");
+    }
+    if hex.len() == 64 {
+        return Ok(Sha2Secret::Digest(parse_caching_sha2_hash(&hex.to_ascii_lowercase())?));
+    }
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<Result<_, _>>()?;
+    Ok(Sha2Secret::Salted(SaltedSha2::parse(&bytes)?))
+}
+
 impl Config {
+    /// The key for caching_sha2_password full authentication without TLS: the
+    /// configured one, or a new one if some user has a salted hash.
+    pub fn rsa_key(&self, base: &Path, users: &HashMap<String, Credentials>) -> anyhow::Result<Option<ServerRsaKey>> {
+        if let Some(p) = &self.frontend.rsa_private_key {
+            let p = resolve(base, p);
+            let pem = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            return Ok(Some(ServerRsaKey::from_pem(&pem).with_context(|| p.display().to_string())?));
+        }
+        if users.values().any(|c| matches!(c.caching_sha2, Some(Sha2Secret::Salted(_)))) {
+            return Ok(Some(ServerRsaKey::generate()?));
+        }
+        Ok(None)
+    }
+
     /// TLS for application connections, if `[listen.tls]` is set.
     pub fn client_tls(&self, base: &Path) -> anyhow::Result<Option<ClientTls>> {
         let Some(t) = &self.listen.tls else { return Ok(None) };
@@ -342,6 +382,14 @@ mod tests {
         let m = load(&format!("[[frontend.users]]\nname = \"a\"\npassword_hash = \"{native}\"\ncaching_sha2_hash = \"{sha2}\"")).unwrap();
         assert!(m["a"].caching_sha2.is_some() && m["a"].native.is_some());
         assert!(load("[[frontend.users]]\nname = \"a\"").is_err(), "a user needs a hash");
+        // MySQL's salted form, as printed by hash-password and as HEX() from mysql.user.
+        let salted = String::from_utf8(SaltedSha2::new("pw").to_bytes()).unwrap();
+        let m = load(&format!("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"{salted}\"")).unwrap();
+        assert!(matches!(&m["a"].caching_sha2, Some(Sha2Secret::Salted(h)) if h.verify(b"pw")));
+        let mysql_hex = "0x244124303035240C416701730263286E17451B271278265532181F633046594632357330746D34426A3738687736756532655A542E6D66534269486D675A6137794874774D42";
+        let m = load(&format!("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"{mysql_hex}\"")).unwrap();
+        assert!(matches!(&m["a"].caching_sha2, Some(Sha2Secret::Salted(h)) if h.verify(b"probe-pw")));
+        assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"$A$005$short\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"abc\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\npassword_hash = \"*12\"").is_err());
     }
