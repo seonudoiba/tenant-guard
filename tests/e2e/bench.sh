@@ -12,7 +12,7 @@ TG="$ROOT/target/release/tenant-guard"
 [ -x "$TG" ] || TG="$TG.exe"
 PHP=(php -d extension_dir="$(dirname "$(command -v php)")/ext" -d extension=mysqli)
 
-docker exec -i tg-test-mysql mysql < "$HERE/schema.sql" 2>/dev/null || true
+docker exec -i tg-test-mysql mysql < "$HERE/schema.sql"
 docker exec -i tg-test-mysql mysql < "$HERE/seed.sql"
 # 500 orders for tenant 1, two lines each.
 docker exec -i tg-test-mysql mysql app <<'SQL'

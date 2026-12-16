@@ -15,7 +15,7 @@ PHP_EXT="$(dirname "$(command -v php)")/ext"
 
 echo "backend: $TG_BACKEND ($DB_CONTAINER)"
 start_db
-db < "$HERE/schema.sql" 2>/dev/null || true
+db < "$HERE/schema.sql"
 if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 

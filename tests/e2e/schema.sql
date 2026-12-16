@@ -1,10 +1,15 @@
-CREATE DATABASE IF NOT EXISTS app;
+-- Recreated on every run, so a change here reaches an existing container.
+DROP DATABASE IF EXISTS app;
+CREATE DATABASE app;
 USE app;
 CREATE TABLE tenants (id INT PRIMARY KEY, name VARCHAR(50), plan_id INT, status VARCHAR(10));
-CREATE TABLE customers (id INT PRIMARY KEY, org_id INT NOT NULL, name VARCHAR(50), vip TINYINT DEFAULT 0, KEY(org_id));
-CREATE TABLE orders (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, customer_id INT, total DECIMAL(10,2), paid TINYINT DEFAULT 0, country CHAR(2), KEY(tenant_id));
+CREATE TABLE customers (id INT PRIMARY KEY, org_id INT NOT NULL, name VARCHAR(50), vip TINYINT DEFAULT 0, KEY(org_id),
+  FOREIGN KEY (org_id) REFERENCES tenants(id));
+CREATE TABLE orders (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, customer_id INT, total DECIMAL(10,2), paid TINYINT DEFAULT 0, country CHAR(2), KEY(tenant_id),
+  FOREIGN KEY (tenant_id) REFERENCES tenants(id));
 CREATE TABLE order_lines (id INT PRIMARY KEY AUTO_INCREMENT, order_id INT NOT NULL, qty INT, KEY(order_id));
-CREATE TABLE invoices (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, order_id INT, amount DECIMAL(10,2));
+CREATE TABLE invoices (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, order_id INT, amount DECIMAL(10,2),
+  FOREIGN KEY (tenant_id) REFERENCES tenants(id));
 CREATE TABLE countries (code CHAR(2) PRIMARY KEY, name VARCHAR(50));
 CREATE TABLE sessions (id VARCHAR(40) PRIMARY KEY, payload TEXT);
 CREATE TABLE platform_users (id INT PRIMARY KEY, email VARCHAR(80));

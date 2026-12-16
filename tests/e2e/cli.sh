@@ -54,6 +54,8 @@ T2=$("$TG" -c "$C" token sign --tenant 2 --actor cli:test)
 T3=$("$TG" -c "$C" token sign --tenant 3 --actor cli:test)
 TALL=$("$TG" -c "$C" token sign --tenant '*' --actor cli:test)
 TRO=$("$TG" -c "$C" token sign --tenant '*:ro' --actor cli:test)
+# The registry draft, read from the backend with the config's [backend] login.
+DRAFT=$("$TG" -c "$C" registry draft 2>&1)
 # From here on, container paths must reach docker unconverted (Git Bash).
 export MSYS_NO_PATHCONV=1
 
@@ -155,6 +157,13 @@ sequence_checks() {
   check "per-tenant sequence: a tenant without one gets the server's error" "Unknown SEQUENCE: 'invoice_seq_3'" \
     "$(echo "SET @__tenant='$T3'; SELECT NEXTVAL(invoice_seq);" | app)"
 }
+
+check "registry draft: the tenants table, from the foreign keys" '^\[tables\.root\]$' "$DRAFT"
+check "registry draft: orders is a tenant table" '^  "orders",$' "$DRAFT"
+if [ "$TG_BACKEND" = mariadb ]; then
+  check "registry draft: invoice_seq is per tenant, and tenant 3 has none" \
+    '# "invoice_seq",.*2 found \(invoice_seq_1, invoice_seq_2\); missing for tenant\(s\) 3$' "$DRAFT"
+fi
 
 if running tg-test-mysql; then
   echo "mysql client: $(docker exec tg-test-mysql mysql --version)"
