@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test: real MySQL in Docker, the proxy, and PHP mysqli as the client.
 # Test-only credentials; nothing here is used outside this test.
+# Then runs cli.sh, the same kind of checks with the mysql command-line client.
 # Usage: tests/e2e/run.sh            (needs docker, php with mysqli, a release build)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -48,3 +49,7 @@ php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/
   "$("$TG" -c "$C" token sign --tenant '*:ro' --actor job:report)" \
   "$("$TG" -c "$C" token sign --tenant '*' --actor test)" \
   "$WORK/secrets/test-ca.pem" "$WORK/secrets/mysql-ca.pem"
+
+echo
+echo "With the mysql command-line client:"
+"$HERE/cli.sh"

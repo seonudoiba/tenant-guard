@@ -1,0 +1,42 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"SHOW TABLES\", \"SHOW FULL TABLES\", \"SHOW TABLES LIKE 'ord%'\",\n\"SHOW TABLES FROM app\", \"SHOW TABLES IN `app` LIKE 'o%'\",\n\"SHOW TABLES FROM mysql\", \"SHOW TABLES FROM information_schema\",\n\"SHOW TABLES WHERE Tables_in_app IN (SELECT name FROM customers)\",\n\"SHOW TABLES WHERE Tables_in_app = 'orders'\",\n\"SHOW VARIABLES WHERE Value IN (SELECT name FROM customers)\",\n\"SHOW COLUMNS FROM orders\", \"SHOW CREATE TABLE orders\", \"SHOW DATABASES\",])"
+---
+SHOW TABLES
+  => PASS
+
+SHOW FULL TABLES
+  => PASS
+
+SHOW TABLES LIKE 'ord%'
+  => PASS
+
+SHOW TABLES FROM app
+  => PASS
+
+SHOW TABLES IN `app` LIKE 'o%'
+  => PASS
+
+SHOW TABLES FROM mysql
+  => REFUSE foreign_schema: schema `mysql` is not guarded
+
+SHOW TABLES FROM information_schema
+  => REFUSE foreign_schema: schema `information_schema` is not guarded
+
+SHOW TABLES WHERE Tables_in_app IN (SELECT name FROM customers)
+  => REFUSE forbidden_statement: SHOW TABLES may filter only with LIKE
+
+SHOW TABLES WHERE Tables_in_app = 'orders'
+  => REFUSE forbidden_statement: SHOW TABLES may filter only with LIKE
+
+SHOW VARIABLES WHERE Value IN (SELECT name FROM customers)
+  => REFUSE unhandled_relation: `customers` appears in a position the rewriter does not understand
+
+SHOW COLUMNS FROM orders
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW CREATE TABLE orders
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW DATABASES
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session

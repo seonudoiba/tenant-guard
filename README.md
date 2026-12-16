@@ -324,6 +324,10 @@ executable comments. It also ends any session where the server reports
 | MySQL 8.0, 8.4, 9.x | PHP mysqli and PDO, Python PyMySQL and mysqlclient, Node.js mysql2, Go go-sql-driver, Java Connector/J and MariaDB Connector/J, Ruby mysql2 |
 | MariaDB 10.11, 11.4 | |
 
+The end-to-end tests run today against MySQL 8.0 with PHP mysqli
+(`tests/e2e/run.sh`) and the `mysql` command-line client (`tests/e2e/cli.sh`). In
+a tenant session the CLI can run queries, `SHOW TABLES` and piped scripts.
+
 ---
 
 ## Contributing

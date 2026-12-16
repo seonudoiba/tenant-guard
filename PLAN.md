@@ -161,6 +161,7 @@ expected actors (`[policy] platform_actors = ["job:*", "migrate"]`).
 | `COM_RESET_CONNECTION` / `COM_CHANGE_USER` from the client | Clears the tenant and the statement map. |
 | Token expiry | `expiry_mode = "at_bind"` (default) or `"per_statement"`. |
 | No tenant bound yet | Only binding, `COM_PING`, `COM_QUIT` and the driver init queries on the allowlist (`SET NAMES`, `SET autocommit`, `SELECT @@…`, `SHOW VARIABLES LIKE …` and similar, per driver) are accepted. |
+| Statements in a tenant session | Queries and writes (rewritten), session `SET`, transactions, `USE` of a guarded schema, `SHOW VARIABLES` / `STATUS` / `COLLATION` / `CHARSET`, and `SHOW [FULL] TABLES [FROM db] [LIKE …]` for a guarded schema (the table list is the same for every tenant; `WHERE` is refused because it could hold a subquery). Everything else, including DDL, `SHOW COLUMNS` and `SHOW CREATE`, is refused. |
 | Unknown tables | A table not listed in the registry is refused in enforce mode and logged as `unknown_table` in observe mode. |
 
 ---

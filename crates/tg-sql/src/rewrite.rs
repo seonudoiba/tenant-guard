@@ -16,7 +16,8 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ContextModifier, Delete, Expr, FromTable, Ident,
     Insert, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnInsert, Query, Select,
-    SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Update, Use,
+    SelectItem, Set, SetExpr, ShowStatementFilter, ShowStatementFilterPosition, ShowStatementOptions,
+    Statement, TableFactor, TableObject, TableWithJoins, Update, Use,
     Value, VisitMut, VisitorMut, visit_expressions, visit_relations,
 };
 use sqlparser::dialect::MySqlDialect;
@@ -270,7 +271,8 @@ fn kind_of(stmt: &Statement) -> StatementKind {
         Statement::ShowVariables { .. }
         | Statement::ShowStatus { .. }
         | Statement::ShowCollation { .. }
-        | Statement::ShowCharset(_) => StatementKind::Show,
+        | Statement::ShowCharset(_)
+        | Statement::ShowTables { .. } => StatementKind::Show,
         Statement::Use(_) => StatementKind::Use,
         _ => StatementKind::Other,
     }
@@ -419,6 +421,11 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
                 return Err(Refusal::new(Reason::ForeignSchema, format!("schema `{name}` is not guarded")));
             }
         }
+        Statement::ShowTables { terse, history, extended, external, show_options, .. } => {
+            show_tables_ok(ctx, *terse || *history || *extended || *external, show_options)?;
+            // Nothing in it reads rows; the table list is the same for every tenant.
+            return Ok(Outcome::Pass);
+        }
         _ => match kind_of(stmt) {
             StatementKind::Transaction | StatementKind::Show => {}
             _ => {
@@ -446,6 +453,34 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
         sql: stmt.to_string(),
         param_checks: rw.param_indexes(&placeholders),
     })
+}
+
+/// `SHOW [FULL] TABLES [{FROM | IN} db] [LIKE 'pattern']` in a tenant session:
+/// only a guarded database, and no `WHERE`, which could hold a subquery.
+fn show_tables_ok(ctx: &Context<'_>, non_mysql: bool, o: &ShowStatementOptions) -> R<()> {
+    let refuse = |why: &str| Err(Refusal::new(Reason::ForbiddenStatement, why.to_owned()));
+    if non_mysql || o.starts_with.is_some() || o.limit.is_some() || o.limit_from.is_some() {
+        return refuse("only SHOW [FULL] TABLES [FROM db] [LIKE 'pattern'] is allowed");
+    }
+    match &o.filter_position {
+        None
+        | Some(ShowStatementFilterPosition::Infix(ShowStatementFilter::Like(_)))
+        | Some(ShowStatementFilterPosition::Suffix(ShowStatementFilter::Like(_))) => {}
+        Some(_) => return refuse("SHOW TABLES may filter only with LIKE"),
+    }
+    if let Some(show_in) = &o.show_in {
+        let Some(name) = &show_in.parent_name else {
+            return refuse("SHOW TABLES needs a database name after FROM");
+        };
+        let db = match name.0.as_slice() {
+            [ObjectNamePart::Identifier(i)] => i.value.clone(),
+            _ => return refuse("SHOW TABLES FROM takes a database name"),
+        };
+        if !ctx.registry.guards_schema(&db) {
+            return Err(Refusal::new(Reason::ForeignSchema, format!("schema `{db}` is not guarded")));
+        }
+    }
+    Ok(())
 }
 
 /// Only built-in functions may be called: a stored function can read any table.

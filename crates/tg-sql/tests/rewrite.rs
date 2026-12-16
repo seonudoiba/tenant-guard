@@ -344,3 +344,22 @@ fn plan_cache_agrees_with_full_analysis() {
     assert!(hits > corpus.len(), "only {hits} hits");
     eprintln!("{} statements, {hits} hits, {} entries", corpus.len(), cache.entries());
 }
+
+#[test]
+fn show_tables() {
+    insta::assert_snapshot!(run(&[
+        "SHOW TABLES",
+        "SHOW FULL TABLES",
+        "SHOW TABLES LIKE 'ord%'",
+        "SHOW TABLES FROM app",
+        "SHOW TABLES IN `app` LIKE 'o%'",
+        "SHOW TABLES FROM mysql",
+        "SHOW TABLES FROM information_schema",
+        "SHOW TABLES WHERE Tables_in_app IN (SELECT name FROM customers)",
+        "SHOW TABLES WHERE Tables_in_app = 'orders'",
+        "SHOW VARIABLES WHERE Value IN (SELECT name FROM customers)",
+        "SHOW COLUMNS FROM orders",
+        "SHOW CREATE TABLE orders",
+        "SHOW DATABASES",
+    ]));
+}
