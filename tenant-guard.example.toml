@@ -89,6 +89,10 @@ views_as_tenant = []
 # and read with LASTVAL / PREVIOUS VALUE FOR. One counter for all tenants; SETVAL
 # is refused. Refused on a MySQL backend, where these names call stored functions.
 sequences = []
+# MariaDB only: one sequence per tenant. In tenant 42's session, NEXTVAL(invoice_seq)
+# counts invoice_seq_42, which the tenant may also SETVAL. Create invoice_seq_<id>
+# for each tenant; a tenant without one gets MariaDB's "doesn't exist" error.
+tenant_sequences = []
 
 [tables.column_overrides]
 # legacy_contacts = "org_id"

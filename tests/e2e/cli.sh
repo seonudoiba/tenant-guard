@@ -51,6 +51,7 @@ sleep 2
 C="$WORK/tenant-guard.toml"
 T1=$("$TG" -c "$C" token sign --tenant 1 --actor cli:test)
 T2=$("$TG" -c "$C" token sign --tenant 2 --actor cli:test)
+T3=$("$TG" -c "$C" token sign --tenant 3 --actor cli:test)
 TALL=$("$TG" -c "$C" token sign --tenant '*' --actor cli:test)
 TRO=$("$TG" -c "$C" token sign --tenant '*:ro' --actor cli:test)
 # From here on, container paths must reach docker unconverted (Git Bash).
@@ -117,7 +118,8 @@ tenant_checks() {
   sequence_checks
 }
 
-# MariaDB sequences (order_seq is listed in the registry, unlisted_seq is not).
+# MariaDB sequences (order_seq is listed in the registry, unlisted_seq is not;
+# invoice_seq is per tenant: invoice_seq_1 starts at 1001, invoice_seq_2 at 2001).
 sequence_checks() {
   if [ "$TG_BACKEND" != mariadb ]; then
     check "NEXTVAL refused on a MySQL backend (it would call a stored function)" 'not MariaDB' \
@@ -139,6 +141,19 @@ sequence_checks() {
   check "NEXTVAL is refused before a tenant is bound" 'no tenant is bound' "$(echo "SELECT NEXTVAL(order_seq);" | app)"
   check "reading the sequence as a table is refused" 'unknown_table' \
     "$(echo "SET @__tenant='$T1'; SELECT * FROM order_seq;" | app)"
+  check "per-tenant sequence: tenant 1 counts its own" '^1$' \
+    "$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(invoice_seq) DIV 1000;" | app)"
+  check "per-tenant sequence: tenant 2 counts its own" '^2$' \
+    "$(echo "SET @__tenant='$T2'; SELECT NEXT VALUE FOR invoice_seq DIV 1000;" | app)"
+  n=$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(invoice_seq);" | app)
+  check "per-tenant sequence: a tenant may SETVAL its own" "^$((n + 11))\$" \
+    "$(echo "SET @__tenant='$T1'; SELECT SETVAL(invoice_seq, $((n + 10))); SELECT NEXTVAL(invoice_seq);" | app | tail -1)"
+  check "per-tenant sequence: tenant 2's is still its own" '^2$' \
+    "$(echo "SET @__tenant='$T2'; SELECT NEXTVAL(invoice_seq) DIV 1000;" | app)"
+  check "per-tenant sequence: another tenant's by name is refused" 'unknown_sequence' \
+    "$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(invoice_seq_2);" | app)"
+  check "per-tenant sequence: a tenant without one gets the server's error" "Unknown SEQUENCE: 'invoice_seq_3'" \
+    "$(echo "SET @__tenant='$T3'; SELECT NEXTVAL(invoice_seq);" | app)"
 }
 
 if running tg-test-mysql; then

@@ -437,6 +437,31 @@ mod tests {
     }
 
     #[test]
+    fn per_tenant_sequences() {
+        let reg = Registry::from_toml(
+            "[tenancy]\ndatabases = [\"app\"]\n[tables]\ntenant = [\"orders\"]\ntenant_sequences = [\"inv_seq\"]",
+        )
+        .unwrap();
+        let c = PlanCache::new(1 << 20);
+        let check = |sql: &str, tenant: &Tenant| {
+            let ctx = Context { registry: &reg, tenant, strict: false, mariadb: true };
+            let (a, r) = c.analyze(sql, &ctx);
+            assert_eq!(a, analyze(sql, &ctx), "cache result differs for {sql} as {tenant}");
+            r
+        };
+        let int = |n| Tenant::One(TenantId::Int(n));
+        // The tenant id in the name is cut out of the plan like the one in a filter.
+        assert_eq!(check("INSERT INTO orders (id, note) VALUES (NEXTVAL(inv_seq), 'a')", &int(7)), CacheResult::Miss);
+        assert_eq!(check("INSERT INTO orders (id, note) VALUES (NEXTVAL(inv_seq), 'b')", &int(9)), CacheResult::Hit);
+        assert_eq!(check("INSERT INTO orders (id, note) VALUES (NEXTVAL(inv_seq), 'c')", &int(-3)), CacheResult::Hit);
+        // String ids are checked by value, so they are not shared.
+        let s = |v: &str| Tenant::One(TenantId::Str(v.into()));
+        check("SELECT NEXTVAL(inv_seq)", &s("acme"));
+        assert_eq!(check("SELECT NEXTVAL(inv_seq)", &s("o'brien")), CacheResult::Uncacheable);
+        assert_eq!(check("SELECT NEXTVAL(inv_seq)", &s("beta")), CacheResult::Uncacheable);
+    }
+
+    #[test]
     fn string_tenants_and_bypass() {
         let c = PlanCache::new(1 << 20);
         let ta = Tenant::One(TenantId::Str("acme".into()));

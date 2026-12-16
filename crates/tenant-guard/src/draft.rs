@@ -23,6 +23,9 @@ pub struct DraftArgs {
     pub tls: BackendTls,
 }
 
+/// The most tenants the draft reads to list missing per-tenant sequences.
+const MAX_TENANTS: usize = 100_000;
+
 fn text(row: &Row, i: usize) -> String {
     row.get(i).cloned().flatten().unwrap_or_default()
 }
@@ -87,7 +90,6 @@ pub async fn run(a: DraftArgs) -> anyhow::Result<()> {
     )
     .await
     .context("reading information_schema.KEY_COLUMN_USAGE")?;
-    let _ = io.write_flush(0, &[tg_protocol::consts::com::QUIT]).await;
 
     let facts = SchemaFacts {
         tables: tables
@@ -111,7 +113,32 @@ pub async fn run(a: DraftArgs) -> anyhow::Result<()> {
             })
             .collect(),
     };
-    let draft = classify(&facts, &a.column, &a.databases);
+    let mut draft = classify(&facts, &a.column, &a.databases);
+    // To list the tenants that have no sequence of a per-tenant family yet.
+    if let (false, Some((schema, table, key))) = (draft.tenant_sequences.is_empty(), &draft.root_source) {
+        let ident = |s: &str| format!("`{}`", s.replace('`', "``"));
+        let rows = query(
+            &mut io,
+            caps,
+            &format!(
+                "SELECT {} FROM {}.{} LIMIT {}",
+                ident(key),
+                ident(schema),
+                ident(table),
+                MAX_TENANTS + 1
+            ),
+        )
+        .await
+        .with_context(|| format!("reading tenant ids from {schema}.{table}"))?;
+        if rows.len() <= MAX_TENANTS {
+            let mut ids: Vec<String> = rows.iter().map(|r| text(r, 0)).collect();
+            tg_policy::draft::sort_ids(&mut ids);
+            draft.note_tenants(&ids);
+        } else {
+            eprintln!("{schema}.{table} has over {MAX_TENANTS} rows; not listing missing per-tenant sequences");
+        }
+    }
+    let _ = io.write_flush(0, &[tg_protocol::consts::com::QUIT]).await;
     let source = format!("{} ({})", a.addr, a.databases.join(", "));
     let out = render(&draft, &source);
 

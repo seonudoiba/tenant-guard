@@ -58,6 +58,8 @@ shared = ["sessions"]
 deny = ["platform_users"]
 # A MariaDB sequence (schema-mariadb.sql); on MySQL, NEXTVAL is refused.
 sequences = ["order_seq"]
+# One sequence per tenant: invoice_seq_1, invoice_seq_2 (tenant 3 has none).
+tenant_sequences = ["invoice_seq"]
 
 [tables.column_overrides]
 customers = "org_id"

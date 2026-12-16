@@ -7,7 +7,9 @@
 //!   derived) table → `derived`
 //! * well-known framework tables → suggested `shared` / `global`, commented out
 //! * everything else → listed as unclassified (refused until someone decides)
-//! * MariaDB sequences → suggested `sequences`, commented out
+//! * MariaDB sequences → suggested `sequences`, commented out; families named
+//!   `<name>_<tenant id>` → suggested `tenant_sequences`, with the tenants that
+//!   have none yet (see [`Draft::note_tenants`])
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -96,6 +98,30 @@ pub struct Draft {
     pub global_suggested: Vec<(String, &'static str)>,
     pub unclassified: Vec<(String, &'static str)>,
     pub sequences: Vec<String>,
+    pub tenant_sequences: Vec<TenantSequence>,
+    /// The tenants table as `information_schema` spells it: (schema, table, key).
+    pub root_source: Option<(String, String, String)>,
+}
+
+/// Sequences named `<name>_<tenant id>`: one per tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantSequence {
+    pub name: String,
+    /// The tenant ids that have one.
+    pub ids: Vec<String>,
+    /// Tenants that have none, once [`Draft::note_tenants`] has run.
+    pub missing: Option<Vec<String>>,
+}
+
+impl Draft {
+    /// Records the ids in the tenants table, so the draft can list the tenants
+    /// that have no sequence yet.
+    pub fn note_tenants(&mut self, ids: &[String]) {
+        for ts in &mut self.tenant_sequences {
+            let have: BTreeSet<&str> = ts.ids.iter().map(String::as_str).collect();
+            ts.missing = Some(ids.iter().filter(|i| !have.contains(i.as_str())).cloned().collect());
+        }
+    }
 }
 
 fn key(schema: &str, table: &str) -> (String, String) {
@@ -171,7 +197,39 @@ pub fn classify(facts: &SchemaFacts, column: &str, databases: &[String]) -> Draf
         ..Draft::default()
     };
 
-    draft.sequences = facts.sequences.iter().map(|(s, n)| display(&key(s, n))).collect();
+    draft.root_source = root_key.as_ref().and_then(|(t, c)| {
+        single
+            .iter()
+            .find(|fk| key(&fk.ref_schema, &fk.ref_table) == *t && fk.ref_column == *c)
+            .map(|fk| (fk.ref_schema.clone(), fk.ref_table.clone(), fk.ref_column.clone()))
+    });
+
+    // `<name>_<id>` with two or more ids is a per-tenant family.
+    let id_like = |suffix: &str| match id_type {
+        "int" => suffix.parse::<i64>().is_ok(),
+        _ => !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+    };
+    let mut families: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for (s, n) in &facts.sequences {
+        if let Some((base, suffix)) = n.rsplit_once('_') {
+            if !base.is_empty() && id_like(suffix) {
+                families.entry(key(s, base)).or_default().push(suffix.to_owned());
+            }
+        }
+    }
+    families.retain(|_, ids| ids.len() >= 2);
+    for (k, ids) in &mut families {
+        sort_ids(ids);
+        draft.tenant_sequences.push(TenantSequence { name: display(k), ids: ids.clone(), missing: None });
+    }
+    draft.sequences = facts
+        .sequences
+        .iter()
+        .filter(|(s, n)| {
+            !n.rsplit_once('_').is_some_and(|(b, x)| id_like(x) && families.contains_key(&key(s, b)))
+        })
+        .map(|(s, n)| display(&key(s, n)))
+        .collect();
     draft.sequences.sort();
 
     for (k, is_view) in &tables {
@@ -242,6 +300,24 @@ pub fn classify(facts: &SchemaFacts, column: &str, databases: &[String]) -> Draf
         }
     }
     draft
+}
+
+/// Sorts tenant ids, numerically when they are all numbers.
+pub fn sort_ids(ids: &mut [String]) {
+    if ids.iter().all(|i| i.parse::<i64>().is_ok()) {
+        ids.sort_by_key(|i| i.parse::<i64>().unwrap_or_default());
+    } else {
+        ids.sort();
+    }
+}
+
+/// `a, b, c and 7 more`.
+fn some(items: &[String], max: usize) -> String {
+    let mut out = items.iter().take(max).cloned().collect::<Vec<_>>().join(", ");
+    if items.len() > max {
+        let _ = write!(out, " and {} more", items.len() - max);
+    }
+    out
 }
 
 fn is_int_type(t: &str) -> bool {
@@ -319,6 +395,26 @@ pub fn render(d: &Draft, source: &str) -> String {
         let _ = writeln!(out, "# session may count it up (NEXTVAL) but not set it. Uncomment what tenants use.");
         let seqs: Vec<(String, &str)> = d.sequences.iter().map(|s| (s.clone(), "MariaDB sequence")).collect();
         suggested_list(&mut out, "sequences", &seqs);
+    }
+    if !d.tenant_sequences.is_empty() {
+        let _ = writeln!(out, "# MariaDB sequences with one counter per tenant: in tenant 42's session,");
+        let _ = writeln!(out, "# NEXTVAL(invoice_seq) counts invoice_seq_42. Create one for each new tenant.");
+        let seqs: Vec<(String, String)> = d
+            .tenant_sequences
+            .iter()
+            .map(|ts| {
+                let names: Vec<String> = ts.ids.iter().map(|i| format!("{}_{i}", ts.name)).collect();
+                let found = format!("{} found ({})", ts.ids.len(), some(&names, 3));
+                let missing = match &ts.missing {
+                    None => String::new(),
+                    Some(m) if m.is_empty() => "; every tenant has one".to_owned(),
+                    Some(m) => format!("; missing for tenant(s) {}", some(m, 10)),
+                };
+                (ts.name.clone(), format!("{found}{missing}"))
+            })
+            .collect();
+        let seqs: Vec<(String, &str)> = seqs.iter().map(|(n, why)| (n.clone(), why.as_str())).collect();
+        suggested_list(&mut out, "tenant_sequences", &seqs);
     }
     if !d.unclassified.is_empty() {
         let _ = writeln!(out);
@@ -407,7 +503,13 @@ mod tests {
                 fk("line_notes", "line_id", "order_lines", "id"),
                 fk("orders", "country", "countries", "code"),
             ],
-            sequences: vec![("app".into(), "order_seq".into())],
+            sequences: vec![
+                ("app".into(), "order_seq".into()),
+                ("app".into(), "Inv_Seq_1".into()),
+                ("app".into(), "inv_seq_12".into()),
+                ("app".into(), "inv_seq_2".into()),
+                ("app".into(), "lone_seq_1".into()),
+            ],
         }
     }
 
@@ -440,6 +542,24 @@ mod tests {
         let reg = Registry::from_toml(&enabled).unwrap_or_else(|e| panic!("{e}\n{enabled}"));
         assert!(reg.is_sequence(None, "order_seq") && reg.is_sequence(Some("APP"), "Order_Seq"));
         assert!(!reg.is_sequence(Some("other"), "order_seq"));
+    }
+
+    #[test]
+    fn per_tenant_sequence_families() {
+        let mut d = classify(&facts(), "tenant_id", &["app".into()]);
+        assert_eq!(d.sequences, vec!["lone_seq_1", "order_seq"]);
+        assert_eq!(d.tenant_sequences.len(), 1);
+        assert_eq!((d.tenant_sequences[0].name.as_str(), &d.tenant_sequences[0].ids), ("inv_seq", &vec!["1".into(), "2".into(), "12".into()]));
+        assert_eq!(d.root_source, Some(("app".into(), "tenants".into(), "id".into())));
+        let text = render(&d, "test");
+        assert!(text.contains("# \"inv_seq\",   # suggested: 3 found (inv_seq_1, inv_seq_2, inv_seq_12)\n"), "{text}");
+        d.note_tenants(&["1".into(), "2".into(), "3".into(), "12".into(), "40".into()]);
+        let text = render(&d, "test");
+        assert!(text.contains("3 found (inv_seq_1, inv_seq_2, inv_seq_12); missing for tenant(s) 3, 40\n"), "{text}");
+        // Uncommented, the suggestion is a valid registry.
+        let enabled = text.replace("  # \"inv_seq\",", "  \"inv_seq\",").replace("  # \"order_seq\",", "  \"order_seq\",");
+        let reg = Registry::from_toml(&enabled).unwrap_or_else(|e| panic!("{e}\n{enabled}"));
+        assert!(reg.is_tenant_sequence(None, "inv_seq") && reg.is_sequence(None, "order_seq"));
     }
 
     #[test]

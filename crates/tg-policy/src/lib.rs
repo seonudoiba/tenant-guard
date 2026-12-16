@@ -8,6 +8,6 @@ pub mod tenant;
 pub mod token;
 
 pub use mode::Mode;
-pub use registry::{Lookup, Registry, RegistryConfig, RegistryError, TableKind};
+pub use registry::{Lookup, Registry, RegistryConfig, RegistryError, TableKind, tenant_sequence_suffix};
 pub use tenant::{Tenant, TenantId};
 pub use token::{Binding, TokenError, TokenKeys};

@@ -15,6 +15,7 @@ global = ["countries", "plans"]
 shared = ["sessions", "jobs"]
 deny = ["platform_users"]
 sequences = ["order_seq", "app.invoice_seq"]
+tenant_sequences = ["counter_seq", "app.ticket_seq"]
 
 [tables.column_overrides]
 customers = "org_id"
@@ -356,6 +357,79 @@ fn plan_cache_agrees_with_full_analysis() {
     }
     assert!(hits > corpus.len(), "only {hits} hits");
     eprintln!("{} statements, {hits} hits, {} entries", corpus.len(), cache.entries());
+}
+
+#[test]
+fn tenant_sequences() {
+    let reg = registry();
+    let cases = [
+        "SELECT NEXTVAL(counter_seq)",
+        "SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq",
+        "SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)",
+        "SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)",
+        "INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)",
+        "SELECT NEXTVAL(ticket_seq)",
+        "SELECT NEXTVAL(counter_seq_7)",
+        "SELECT NEXTVAL(`counter_seq_42`)",
+        "SELECT NEXTVAL(mysql.counter_seq)",
+        "SELECT NEXTVAL(counter_seq, 2)",
+        "SELECT * FROM counter_seq",
+    ];
+    let mut out = String::new();
+    for (label, tenant, mariadb) in [
+        ("tenant 42, MariaDB", Tenant::One(TenantId::Int(42)), true),
+        ("tenant -7, MariaDB", Tenant::One(TenantId::Int(-7)), true),
+        ("tenant acme-1, MariaDB", Tenant::One(TenantId::Str("acme-1".into())), true),
+        ("tenant o_brien, MariaDB", Tenant::One(TenantId::Str("o_brien".into())), true),
+        ("tenant 42, MySQL", Tenant::One(TenantId::Int(42)), false),
+        ("*:ro, MariaDB", Tenant::AllReadOnly, true),
+        ("*, MariaDB", Tenant::All, true),
+    ] {
+        out.push_str(&format!("## {label}\n\n"));
+        let ctx = Context { registry: &reg, tenant: &tenant, strict: false, mariadb };
+        for sql in cases {
+            let a = analyze(sql, &ctx);
+            let result = match a.outcome {
+                Outcome::Pass => "PASS".to_owned(),
+                Outcome::Rewrite { sql, .. } => format!("REWRITE {sql}"),
+                Outcome::Refuse(r) => format!("REFUSE {}: {}", r.reason.code(), r.detail),
+                Outcome::Bind { .. } => "BIND".to_owned(),
+            };
+            out.push_str(&format!("{sql}\n  => {result}  [tables: {}]\n\n", a.tables.join(", ")));
+        }
+    }
+    // A long string id does not fit in a name.
+    let long = Tenant::One(TenantId::Str("x".repeat(60)));
+    let ctx = Context { registry: &reg, tenant: &long, strict: false, mariadb: true };
+    match analyze("SELECT NEXTVAL(counter_seq)", &ctx).outcome {
+        Outcome::Refuse(r) => out.push_str(&format!("## 60-character id\n\n  => REFUSE {}: {}\n", r.reason.code(), r.detail)),
+        o => panic!("{o:?}"),
+    }
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn tenant_sequences_in_the_registry() {
+    let base = "[tenancy]\ndatabases = [\"app\"]\n[tables]\n";
+    let reg = |t: &str| Registry::from_toml(&format!("{base}{t}"));
+    let r = reg("tenant_sequences = [\"app.s1\", \"s2\"]").unwrap();
+    assert!(r.is_tenant_sequence(Some("APP"), "S1") && !r.is_tenant_sequence(None, "s1"));
+    assert!(r.is_tenant_sequence(None, "s2") && r.is_tenant_sequence(Some("app"), "s2"));
+    assert!(!r.is_tenant_sequence(Some("mysql"), "s2") && !r.is_sequence(None, "s2"));
+    let err = |t: &str| reg(t).unwrap_err().to_string();
+    // A shared sequence may not look like a tenant's own.
+    assert!(err("tenant_sequences = [\"inv\"]\nsequences = [\"inv_7\"]").contains("named like a tenant's own"));
+    assert!(err("tenant_sequences = [\"app.inv\"]\nsequences = [\"inv_-7\"]").contains("named like a tenant's own"));
+    assert!(reg("tenant_sequences = [\"inv\"]\nsequences = [\"inv_all\", \"inv\"]").is_err());
+    reg("tenant_sequences = [\"inv\"]\nsequences = [\"inv_all\", \"invx_7\"]").unwrap();
+    let text = "[tenancy]\nid_type = \"string\"\ndatabases = [\"app\"]\n[tables]\ntenant_sequences = [\"inv\"]\nsequences = [\"inv_all\"]";
+    assert!(Registry::from_toml(text).unwrap_err().to_string().contains("named like a tenant's own"));
+    // Names that cannot take a suffix.
+    assert!(err("tenant_sequences = [\"in-v\"]").contains("only letters"));
+    assert!(err(&format!("tenant_sequences = [\"{}\"]", "s".repeat(44))).contains("longer than 64"));
+    reg(&format!("tenant_sequences = [\"{}\"]", "s".repeat(43))).unwrap();
+    assert!(err("tenant_sequences = [\"s\", \"S\"]").contains("more than once"));
+    assert!(err("tenant_sequences = [\"other.s\"]").contains("not listed in `databases`"));
 }
 
 #[test]

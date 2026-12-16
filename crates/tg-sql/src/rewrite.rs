@@ -461,6 +461,9 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
     rw.audit_relations(stmt)?;
     sequence::check_tenant(stmt, ctx)?;
     check_functions(stmt, ctx.mariadb)?;
+    if sequence::rename_for_tenant(stmt, ctx, id)? {
+        rw.changed = true;
+    }
 
     if !rw.changed {
         if !rw.param_checks.is_empty() {

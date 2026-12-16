@@ -198,6 +198,12 @@ views_as_tenant = ["v_customer_balances"]
 # backend's handshake says MariaDB: on MySQL these names call stored functions.
 sequences = ["order_seq"]
 
+# MariaDB sequences with one counter per tenant: in tenant 42's session the proxy
+# renames NEXTVAL(invoice_seq) to NEXTVAL(`invoice_seq_42`). Tenants may SETVAL
+# their own, never name another's. Tenant ids in names: letters, digits and `-`;
+# a shared sequence may not be named like a tenant's own (invoice_seq_7).
+tenant_sequences = ["invoice_seq"]
+
 # The tenants table itself: the tenant is the row's own key.
 # A tenant may read and update only its own row; insert and delete are refused.
 [tables.root]

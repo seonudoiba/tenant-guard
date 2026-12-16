@@ -23,6 +23,8 @@ pub enum RegistryError {
     NoDatabases,
     #[error("sequence `{0}` is in a schema not listed in `databases`")]
     SequenceSchema(String),
+    #[error("tenant sequence `{name}`: {why}")]
+    TenantSequence { name: String, why: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -73,6 +75,11 @@ pub struct TablesConfig {
     /// every tenant, like a global table that can only be counted up.
     #[serde(default)]
     pub sequences: Vec<String>,
+    /// MariaDB sequences with one counter per tenant: in a tenant session,
+    /// `NEXTVAL(invoice_seq)` counts `invoice_seq_<tenant id>`. `name` or
+    /// `schema.name`. Tenants may also SETVAL them.
+    #[serde(default)]
+    pub tenant_sequences: Vec<String>,
     #[serde(default)]
     pub column_overrides: HashMap<String, String>,
     pub root: Option<RootConfig>,
@@ -160,6 +167,26 @@ pub struct Registry {
     patterns: Vec<(String, TableKind)>,
     /// Sequences: `name` (any guarded schema) or `schema.name`.
     sequences: HashSet<String>,
+    /// Per-tenant sequences, keyed the same way.
+    tenant_sequences: HashSet<String>,
+}
+
+/// The longest name MariaDB allows for a table or sequence.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// The suffix a tenant's own sequence has: `invoice_seq` is `invoice_seq_42` for
+/// tenant 42. `None` if the id cannot be part of a name: only letters, digits
+/// and `-`, so a name splits at its last `_` into base and id, and two tenants
+/// can never share a sequence.
+pub fn tenant_sequence_suffix(id: &crate::TenantId) -> Option<String> {
+    match id {
+        crate::TenantId::Int(n) => Some(n.to_string()),
+        crate::TenantId::Str(s) => is_suffix(s).then(|| s.clone()),
+    }
+}
+
+fn is_suffix(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 fn norm(s: &str) -> String {
@@ -183,6 +210,7 @@ impl Registry {
             exact: HashMap::new(),
             patterns: Vec::new(),
             sequences: HashSet::new(),
+            tenant_sequences: HashSet::new(),
         };
         let t = &cfg.tables;
         let column_for = |name: &str| {
@@ -226,7 +254,8 @@ impl Registry {
         for name in &t.deny {
             reg.insert(name, TableKind::Deny, true)?;
         }
-        for name in &t.sequences {
+        let shared = t.sequences.iter().map(|n| (n, false));
+        for (name, per_tenant) in shared.chain(t.tenant_sequences.iter().map(|n| (n, true))) {
             let key = norm(name);
             if key.contains('*') {
                 return Err(RegistryError::PatternNotAllowed(name.to_owned()));
@@ -236,12 +265,69 @@ impl Registry {
                     return Err(RegistryError::SequenceSchema(name.to_owned()));
                 }
             }
-            if !reg.sequences.insert(key) {
+            if reg.sequences.contains(&key) || reg.tenant_sequences.contains(&key) {
                 return Err(RegistryError::Duplicate(name.to_owned()));
             }
+            if per_tenant {
+                reg.check_tenant_sequence(name, &key)?;
+                reg.tenant_sequences.insert(key);
+            } else {
+                reg.sequences.insert(key);
+            }
         }
+        reg.check_sequence_names(&t.sequences)?;
         reg.check_derived()?;
         Ok(reg)
+    }
+
+    fn check_tenant_sequence(&self, name: &str, key: &str) -> Result<(), RegistryError> {
+        let bad = |why: String| Err(RegistryError::TenantSequence { name: name.to_owned(), why });
+        let base = key.rsplit_once('.').map_or(key, |(_, n)| n);
+        if base.is_empty() || !base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            return bad("the name may hold only letters, digits, `_` and `$`".into());
+        }
+        // An integer id has at most 20 characters (-9223372036854775808).
+        if self.id_type == IdType::Int && base.len() + 1 + 20 > MAX_NAME_LEN {
+            return bad(format!("`{base}_<tenant id>` can be longer than {MAX_NAME_LEN} characters"));
+        }
+        Ok(())
+    }
+
+    /// A shared sequence named like a tenant's own (`invoice_seq_7` next to the
+    /// per-tenant `invoice_seq`) would be counted, and set, by that tenant.
+    fn check_sequence_names(&self, shared: &[String]) -> Result<(), RegistryError> {
+        for name in shared {
+            let key = norm(name);
+            let (schema, n) = match key.rsplit_once('.') {
+                Some((s, n)) => (Some(s), n),
+                None => (None, key.as_str()),
+            };
+            let Some((base, suffix)) = n.rsplit_once('_') else { continue };
+            let id_like = match self.id_type {
+                IdType::Int => suffix.parse::<i64>().is_ok(),
+                IdType::String => is_suffix(suffix),
+            };
+            if id_like && self.has_tenant_sequence(schema, base, true) {
+                return Err(RegistryError::TenantSequence {
+                    name: name.to_owned(),
+                    why: format!("a shared sequence may not be named like a tenant's own `{base}`"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the per-tenant sequence `base` (normalized) is listed for
+    /// `schema`. With `any_schema`, no schema matches one listed in any schema.
+    fn has_tenant_sequence(&self, schema: Option<&str>, base: &str, any_schema: bool) -> bool {
+        let listed = &self.tenant_sequences;
+        match schema {
+            Some(s) => listed.contains(base) || listed.contains(&format!("{s}.{base}")),
+            None => {
+                listed.contains(base)
+                    || (any_schema && listed.iter().any(|k| k.rsplit_once('.').is_some_and(|(_, n)| n == base)))
+            }
+        }
     }
 
     fn insert(&mut self, name: &str, kind: TableKind, pattern_ok: bool) -> Result<(), RegistryError> {
@@ -304,6 +390,19 @@ impl Registry {
                     && (self.sequences.contains(&format!("{s}.{name}")) || self.sequences.contains(&name))
             }
             None => self.sequences.contains(&name),
+        }
+    }
+
+    /// Whether `name` (with `schema` as written, if any) is a listed per-tenant
+    /// sequence in a guarded schema.
+    pub fn is_tenant_sequence(&self, schema: Option<&str>, name: &str) -> bool {
+        let name = norm(name);
+        match schema {
+            Some(s) => {
+                let s = norm(s);
+                self.databases.contains(&s) && self.has_tenant_sequence(Some(&s), &name, false)
+            }
+            None => self.tenant_sequences.contains(&name),
         }
     }
 

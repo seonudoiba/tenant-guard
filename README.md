@@ -135,6 +135,18 @@ Tenant sessions can then call `NEXTVAL(order_seq)`, `NEXT VALUE FOR order_seq`,
 so `SETVAL` is refused, and so is any sequence not on the list. On a MySQL
 backend these names would call stored functions, so the proxy refuses them there.
 
+For a counter of each tenant's own, such as invoice numbers, list the sequence as
+`tenant_sequences = ["invoice_seq"]` and create one sequence per tenant, named
+`invoice_seq_<tenant id>`. The application keeps writing `NEXTVAL(invoice_seq)`,
+and the proxy sends tenant 42's call to `invoice_seq_42`. A tenant may also call
+`SETVAL` on its own sequence, but may not name another tenant's. A tenant that has
+no sequence yet gets MariaDB's error that it does not exist, so create one when
+you add a tenant: `CREATE SEQUENCE invoice_seq_43`. The registry draft suggests
+these families when it finds names like `invoice_seq_1` and `invoice_seq_2`, and
+lists the tenants that do not have one yet. String tenant ids may hold only
+letters, digits and `-` to be used in a name. Platform sessions (`*`) use the
+real names, such as `invoice_seq_42`.
+
 ### 2. Fill in the rest of the config
 
 ```toml
@@ -338,7 +350,8 @@ The end-to-end tests run today against MySQL 8 and MariaDB 11.4
 (`TG_BACKEND=mariadb tests/e2e/run.sh`). The clients are PHP mysqli, the `mysql`
 command-line client and the `mariadb` command-line client (`tests/e2e/cli.sh`). In
 a tenant session the command-line clients can run queries, `SHOW TABLES` and piped
-scripts. Listed MariaDB sequences work (`NEXTVAL`, `NEXT VALUE FOR`, `LASTVAL`).
+scripts. Listed MariaDB sequences work (`NEXTVAL`, `NEXT VALUE FOR`, `LASTVAL`),
+and so do per-tenant ones, including `SETVAL`.
 MariaDB-only syntax the parser does not read is refused, not passed:
 `SET STATEMENT … FOR`, `FOR SYSTEM_TIME` and `TABLE t`.
 

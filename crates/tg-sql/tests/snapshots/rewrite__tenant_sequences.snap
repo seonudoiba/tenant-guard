@@ -1,0 +1,252 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: out
+---
+## tenant 42, MariaDB
+
+SELECT NEXTVAL(counter_seq)
+  => REWRITE SELECT NEXTVAL(`counter_seq_42`)  [tables: counter_seq]
+
+SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq
+  => REWRITE SELECT NEXTVAL(app.`counter_seq_42`), LASTVAL(`Counter_Seq_42`)  [tables: app.counter_seq, counter_seq]
+
+SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)
+  => REWRITE SELECT NEXTVAL(app.`ticket_seq_42`), NEXTVAL(order_seq)  [tables: app.ticket_seq, order_seq]
+
+SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)
+  => REWRITE SELECT SETVAL(`counter_seq_42`, 100), SETVAL(`counter_seq_42`, 5, 1, 0)  [tables: counter_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (NEXTVAL(`counter_seq_42`), 5, 42)  [tables: counter_seq, orders]
+
+SELECT NEXTVAL(ticket_seq)
+  => REFUSE unknown_sequence: `ticket_seq` is not a listed sequence  [tables: ticket_seq]
+
+SELECT NEXTVAL(counter_seq_7)
+  => REFUSE unknown_sequence: `counter_seq_7` is not a listed sequence  [tables: counter_seq_7]
+
+SELECT NEXTVAL(`counter_seq_42`)
+  => REFUSE unknown_sequence: `counter_seq_42` is not a listed sequence  [tables: counter_seq_42]
+
+SELECT NEXTVAL(mysql.counter_seq)
+  => REFUSE unknown_sequence: `mysql.counter_seq` is not a listed sequence  [tables: mysql.counter_seq]
+
+SELECT NEXTVAL(counter_seq, 2)
+  => REFUSE unknown_sequence: `NEXTVAL` must name a sequence: NEXTVAL(counter_seq, 2)  [tables: ]
+
+SELECT * FROM counter_seq
+  => REFUSE unknown_table: `counter_seq` is not in the registry  [tables: counter_seq]
+
+## tenant -7, MariaDB
+
+SELECT NEXTVAL(counter_seq)
+  => REWRITE SELECT NEXTVAL(`counter_seq_-7`)  [tables: counter_seq]
+
+SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq
+  => REWRITE SELECT NEXTVAL(app.`counter_seq_-7`), LASTVAL(`Counter_Seq_-7`)  [tables: app.counter_seq, counter_seq]
+
+SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)
+  => REWRITE SELECT NEXTVAL(app.`ticket_seq_-7`), NEXTVAL(order_seq)  [tables: app.ticket_seq, order_seq]
+
+SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)
+  => REWRITE SELECT SETVAL(`counter_seq_-7`, 100), SETVAL(`counter_seq_-7`, 5, 1, 0)  [tables: counter_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (NEXTVAL(`counter_seq_-7`), 5, -7)  [tables: counter_seq, orders]
+
+SELECT NEXTVAL(ticket_seq)
+  => REFUSE unknown_sequence: `ticket_seq` is not a listed sequence  [tables: ticket_seq]
+
+SELECT NEXTVAL(counter_seq_7)
+  => REFUSE unknown_sequence: `counter_seq_7` is not a listed sequence  [tables: counter_seq_7]
+
+SELECT NEXTVAL(`counter_seq_42`)
+  => REFUSE unknown_sequence: `counter_seq_42` is not a listed sequence  [tables: counter_seq_42]
+
+SELECT NEXTVAL(mysql.counter_seq)
+  => REFUSE unknown_sequence: `mysql.counter_seq` is not a listed sequence  [tables: mysql.counter_seq]
+
+SELECT NEXTVAL(counter_seq, 2)
+  => REFUSE unknown_sequence: `NEXTVAL` must name a sequence: NEXTVAL(counter_seq, 2)  [tables: ]
+
+SELECT * FROM counter_seq
+  => REFUSE unknown_table: `counter_seq` is not in the registry  [tables: counter_seq]
+
+## tenant acme-1, MariaDB
+
+SELECT NEXTVAL(counter_seq)
+  => REWRITE SELECT NEXTVAL(`counter_seq_acme-1`)  [tables: counter_seq]
+
+SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq
+  => REWRITE SELECT NEXTVAL(app.`counter_seq_acme-1`), LASTVAL(`Counter_Seq_acme-1`)  [tables: app.counter_seq, counter_seq]
+
+SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)
+  => REWRITE SELECT NEXTVAL(app.`ticket_seq_acme-1`), NEXTVAL(order_seq)  [tables: app.ticket_seq, order_seq]
+
+SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)
+  => REWRITE SELECT SETVAL(`counter_seq_acme-1`, 100), SETVAL(`counter_seq_acme-1`, 5, 1, 0)  [tables: counter_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (NEXTVAL(`counter_seq_acme-1`), 5, 'acme-1')  [tables: counter_seq, orders]
+
+SELECT NEXTVAL(ticket_seq)
+  => REFUSE unknown_sequence: `ticket_seq` is not a listed sequence  [tables: ticket_seq]
+
+SELECT NEXTVAL(counter_seq_7)
+  => REFUSE unknown_sequence: `counter_seq_7` is not a listed sequence  [tables: counter_seq_7]
+
+SELECT NEXTVAL(`counter_seq_42`)
+  => REFUSE unknown_sequence: `counter_seq_42` is not a listed sequence  [tables: counter_seq_42]
+
+SELECT NEXTVAL(mysql.counter_seq)
+  => REFUSE unknown_sequence: `mysql.counter_seq` is not a listed sequence  [tables: mysql.counter_seq]
+
+SELECT NEXTVAL(counter_seq, 2)
+  => REFUSE unknown_sequence: `NEXTVAL` must name a sequence: NEXTVAL(counter_seq, 2)  [tables: ]
+
+SELECT * FROM counter_seq
+  => REFUSE unknown_table: `counter_seq` is not in the registry  [tables: counter_seq]
+
+## tenant o_brien, MariaDB
+
+SELECT NEXTVAL(counter_seq)
+  => REFUSE unknown_sequence: tenant id `o_brien` cannot name a sequence (letters, digits and `-` only)  [tables: counter_seq]
+
+SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq
+  => REFUSE unknown_sequence: tenant id `o_brien` cannot name a sequence (letters, digits and `-` only)  [tables: app.counter_seq, counter_seq]
+
+SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)
+  => REFUSE unknown_sequence: tenant id `o_brien` cannot name a sequence (letters, digits and `-` only)  [tables: app.ticket_seq, order_seq]
+
+SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)
+  => REFUSE unknown_sequence: tenant id `o_brien` cannot name a sequence (letters, digits and `-` only)  [tables: counter_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)
+  => REFUSE unknown_sequence: tenant id `o_brien` cannot name a sequence (letters, digits and `-` only)  [tables: counter_seq, orders]
+
+SELECT NEXTVAL(ticket_seq)
+  => REFUSE unknown_sequence: `ticket_seq` is not a listed sequence  [tables: ticket_seq]
+
+SELECT NEXTVAL(counter_seq_7)
+  => REFUSE unknown_sequence: `counter_seq_7` is not a listed sequence  [tables: counter_seq_7]
+
+SELECT NEXTVAL(`counter_seq_42`)
+  => REFUSE unknown_sequence: `counter_seq_42` is not a listed sequence  [tables: counter_seq_42]
+
+SELECT NEXTVAL(mysql.counter_seq)
+  => REFUSE unknown_sequence: `mysql.counter_seq` is not a listed sequence  [tables: mysql.counter_seq]
+
+SELECT NEXTVAL(counter_seq, 2)
+  => REFUSE unknown_sequence: `NEXTVAL` must name a sequence: NEXTVAL(counter_seq, 2)  [tables: ]
+
+SELECT * FROM counter_seq
+  => REFUSE unknown_table: `counter_seq` is not in the registry  [tables: counter_seq]
+
+## tenant 42, MySQL
+
+SELECT NEXTVAL(counter_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: counter_seq]
+
+SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: app.counter_seq, counter_seq]
+
+SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: app.ticket_seq, order_seq]
+
+SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)
+  => REFUSE unknown_function: `SETVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: counter_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: counter_seq, orders]
+
+SELECT NEXTVAL(ticket_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: ticket_seq]
+
+SELECT NEXTVAL(counter_seq_7)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: counter_seq_7]
+
+SELECT NEXTVAL(`counter_seq_42`)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: counter_seq_42]
+
+SELECT NEXTVAL(mysql.counter_seq)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: mysql.counter_seq]
+
+SELECT NEXTVAL(counter_seq, 2)
+  => REFUSE unknown_function: `NEXTVAL` is a MariaDB sequence function and the backend is not MariaDB  [tables: ]
+
+SELECT * FROM counter_seq
+  => REFUSE unknown_table: `counter_seq` is not in the registry  [tables: counter_seq]
+
+## *:ro, MariaDB
+
+SELECT NEXTVAL(counter_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: counter_seq]
+
+SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: app.counter_seq, counter_seq]
+
+SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: app.ticket_seq, order_seq]
+
+SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: counter_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: counter_seq, orders]
+
+SELECT NEXTVAL(ticket_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: ticket_seq]
+
+SELECT NEXTVAL(counter_seq_7)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: counter_seq_7]
+
+SELECT NEXTVAL(`counter_seq_42`)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: counter_seq_42]
+
+SELECT NEXTVAL(mysql.counter_seq)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: mysql.counter_seq]
+
+SELECT NEXTVAL(counter_seq, 2)
+  => REFUSE readonly_platform: read-only platform session cannot write  [tables: ]
+
+SELECT * FROM counter_seq
+  => PASS  [tables: counter_seq]
+
+## *, MariaDB
+
+SELECT NEXTVAL(counter_seq)
+  => PASS  [tables: counter_seq]
+
+SELECT NEXT VALUE FOR app.counter_seq, PREVIOUS VALUE FOR Counter_Seq
+  => PASS  [tables: app.counter_seq, counter_seq]
+
+SELECT NEXTVAL(app.ticket_seq), NEXTVAL(order_seq)
+  => PASS  [tables: app.ticket_seq, order_seq]
+
+SELECT SETVAL(counter_seq, 100), SETVAL(counter_seq, 5, 1, 0)
+  => PASS  [tables: counter_seq]
+
+INSERT INTO orders (id, total) VALUES (NEXT VALUE FOR counter_seq, 5)
+  => PASS  [tables: counter_seq, orders]
+
+SELECT NEXTVAL(ticket_seq)
+  => PASS  [tables: ticket_seq]
+
+SELECT NEXTVAL(counter_seq_7)
+  => PASS  [tables: counter_seq_7]
+
+SELECT NEXTVAL(`counter_seq_42`)
+  => PASS  [tables: counter_seq_42]
+
+SELECT NEXTVAL(mysql.counter_seq)
+  => PASS  [tables: mysql.counter_seq]
+
+SELECT NEXTVAL(counter_seq, 2)
+  => PASS  [tables: ]
+
+SELECT * FROM counter_seq
+  => PASS  [tables: counter_seq]
+
+## 60-character id
+
+  => REFUSE unknown_sequence: `counter_seq_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx` is longer than 64 characters

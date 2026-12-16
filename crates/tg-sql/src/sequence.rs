@@ -1,23 +1,27 @@
 //! MariaDB sequences: `NEXTVAL(s)`, `LASTVAL(s)`, `SETVAL(s, n, ...)` and the
 //! standard `NEXT VALUE FOR s` / `PREVIOUS VALUE FOR s`.
 //!
-//! A sequence is one counter shared by every tenant. Tenant sessions may count
-//! it up and read their own last value, on sequences the registry lists; they
-//! may not set it, which would disturb every other tenant. On a MySQL backend the
-//! same names would call stored functions, which can read any table, so they are
-//! allowed only when the backend is MariaDB.
+//! A sequence in `sequences` is one counter shared by every tenant. Tenant
+//! sessions may count it up and read their own last value; they may not set it,
+//! which would disturb every other tenant. A sequence in `tenant_sequences` has
+//! one counter per tenant: the proxy renames `invoice_seq` to the tenant's own
+//! `invoice_seq_42`, which the tenant may also set. On a MySQL backend the same
+//! function names would call stored functions, which can read any table, so they
+//! are allowed only when the backend is MariaDB.
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Statement,
-    visit_expressions,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Statement,
+    visit_expressions, visit_expressions_mut,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use tg_policy::TenantId;
+use tg_policy::registry::{MAX_NAME_LEN, tenant_sequence_suffix};
 
 use crate::refusal::{Reason, Refusal};
-use crate::rewrite::Context;
+use crate::rewrite::{Context, note_literal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeqFn {
@@ -133,6 +137,10 @@ pub(crate) fn check_tenant(stmt: &Statement, ctx: &Context<'_>) -> Result<(), Re
         let Some((schema, name)) = target(f, kind) else {
             return refuse(Reason::UnknownSequence, format!("`{}` must name a sequence: {f}", kind.name()));
         };
+        if ctx.registry.is_tenant_sequence(schema.as_deref(), &name) {
+            // The tenant's own counter, renamed by `rename_for_tenant`.
+            return ControlFlow::Continue(());
+        }
         if !ctx.registry.is_sequence(schema.as_deref(), &name) {
             return refuse(Reason::UnknownSequence, format!("`{}` is not a listed sequence", key(&schema, &name)));
         }
@@ -147,6 +155,60 @@ pub(crate) fn check_tenant(stmt: &Statement, ctx: &Context<'_>) -> Result<(), Re
     match flow {
         ControlFlow::Break(r) => Err(r),
         ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// Renames every per-tenant sequence to the tenant's own: `invoice_seq` (or
+/// `app.invoice_seq`) becomes `` `invoice_seq_42` ``. Runs after `check_tenant`.
+/// Returns whether anything was renamed.
+pub(crate) fn rename_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) -> Result<bool, Refusal> {
+    let mut renamed = false;
+    let mut suffix: Option<Result<String, Refusal>> = None;
+    let flow = visit_expressions_mut(stmt, |e| {
+        let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
+        let Some((schema, name)) = seq_fn(f).and_then(|k| target(f, k)) else { return ControlFlow::Continue(()) };
+        if !ctx.registry.is_tenant_sequence(schema.as_deref(), &name) {
+            return ControlFlow::Continue(());
+        }
+        let suffix = suffix.get_or_insert_with(|| {
+            if matches!(id, TenantId::Str(_)) {
+                // Whether the id fits in a name depends on its value.
+                note_literal();
+            }
+            tenant_sequence_suffix(id).ok_or_else(|| {
+                Refusal::new(
+                    Reason::UnknownSequence,
+                    format!("tenant id `{id}` cannot name a sequence (letters, digits and `-` only)"),
+                )
+            })
+        });
+        let suffix = match suffix {
+            Ok(s) => s,
+            Err(r) => return ControlFlow::Break(r.clone()),
+        };
+        let own = format!("{name}_{suffix}");
+        if own.len() > MAX_NAME_LEN {
+            return ControlFlow::Break(Refusal::new(
+                Reason::UnknownSequence,
+                format!("`{own}` is longer than {MAX_NAME_LEN} characters"),
+            ));
+        }
+        let own = Ident::with_quote('`', own);
+        let FunctionArguments::List(list) = &mut f.args else { return ControlFlow::Continue(()) };
+        match list.args.first_mut() {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(i)))) => *i = own,
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::CompoundIdentifier(parts)))) if parts.len() == 2 => {
+                parts[1] = own;
+            }
+            // `target` accepts only those two forms.
+            _ => return ControlFlow::Break(Refusal::new(Reason::UnknownSequence, "unexpected sequence argument")),
+        }
+        renamed = true;
+        ControlFlow::Continue(())
+    });
+    match flow {
+        ControlFlow::Break(r) => Err(r),
+        ControlFlow::Continue(()) => Ok(renamed),
     }
 }
 
