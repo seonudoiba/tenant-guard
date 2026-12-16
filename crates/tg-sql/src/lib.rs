@@ -12,4 +12,4 @@ mod strict;
 
 pub use refusal::{Reason, Refusal};
 pub use cache::{CacheResult, PlanCache};
-pub use rewrite::{Analysis, Context, Outcome, StatementKind, analyze};
+pub use rewrite::{Analysis, Context, Outcome, StatementKind, analyze, lexical_sql_mode};

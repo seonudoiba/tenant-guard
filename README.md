@@ -311,9 +311,13 @@ docs.
 
 **SQL that changes how SQL is read is refused.** tenant-guard must read every
 statement the way the server will. So it refuses `sql_mode` values with
-`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES` or `ANSI`, and MariaDB's `/*M! … */`
-executable comments. It also ends any session where the server reports
-`NO_BACKSLASH_ESCAPES`, including one set in the server's global `sql_mode`.
+`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`, or a mode that includes it: `ANSI`, and
+MariaDB's `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL` and `MAXDB`. It also refuses
+MariaDB's `/*M! … */` executable comments. Before using a backend session, and
+again after a reset or when a `*` session binds a tenant, it reads the session's
+`sql_mode`. If that value has one of these modes, for example from the server's
+global `sql_mode`, it refuses the connection. It also ends any session where the
+server reports `NO_BACKSLASH_ESCAPES`.
 
 ---
 
@@ -324,9 +328,13 @@ executable comments. It also ends any session where the server reports
 | MySQL 8.0, 8.4, 9.x | PHP mysqli and PDO, Python PyMySQL and mysqlclient, Node.js mysql2, Go go-sql-driver, Java Connector/J and MariaDB Connector/J, Ruby mysql2 |
 | MariaDB 10.11, 11.4 | |
 
-The end-to-end tests run today against MySQL 8.0 with PHP mysqli
-(`tests/e2e/run.sh`) and the `mysql` command-line client (`tests/e2e/cli.sh`). In
-a tenant session the CLI can run queries, `SHOW TABLES` and piped scripts.
+The end-to-end tests run today against MySQL 8 and MariaDB 11.4
+(`TG_BACKEND=mariadb tests/e2e/run.sh`). The clients are PHP mysqli, the `mysql`
+command-line client and the `mariadb` command-line client (`tests/e2e/cli.sh`). In
+a tenant session the command-line clients can run queries, `SHOW TABLES` and piped
+scripts. MariaDB-only syntax the parser does not read is refused, not passed:
+`SET STATEMENT … FOR`, `FOR SYSTEM_TIME`, `TABLE t` and sequence functions such
+as `NEXTVAL()`.
 
 ---
 

@@ -336,10 +336,21 @@ fn bind_token(stmt: &Statement) -> Option<R<String>> {
     }
 }
 
-/// sql_mode flags that change how MySQL reads SQL text, so that the rewriter's
-/// parse would no longer match the server's: NO_BACKSLASH_ESCAPES moves where
-/// strings end, ANSI_QUOTES turns "..." into identifiers (ANSI includes it).
-const LEXICAL_MODES: &[&str] = &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI"];
+/// sql_mode flags that change how the server reads SQL text, so that the
+/// rewriter's parse would no longer match the server's: NO_BACKSLASH_ESCAPES
+/// moves where strings end, ANSI_QUOTES turns "..." into identifiers. The rest are
+/// combinations that include ANSI_QUOTES: ANSI in MySQL and MariaDB, and ORACLE,
+/// MSSQL, DB2, POSTGRESQL and MAXDB in MariaDB (and MySQL 5.7).
+const LEXICAL_MODES: &[&str] =
+    &["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI", "ORACLE", "MSSQL", "DB2", "POSTGRESQL", "MAXDB"];
+
+/// The first flag in a comma-separated sql_mode that changes how SQL is read,
+/// if any. The proxy checks the backend session's own `@@sql_mode` with this.
+pub fn lexical_sql_mode(modes: &str) -> Option<&'static str> {
+    modes
+        .split(',')
+        .find_map(|m| LEXICAL_MODES.iter().find(|l| m.trim().eq_ignore_ascii_case(l)).copied())
+}
 
 fn is_sql_mode(name: &ObjectName) -> bool {
     let n = name.to_string().to_ascii_lowercase();
@@ -355,9 +366,7 @@ fn sql_mode_ok(value: &Expr) -> bool {
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
                 note_literal();
                 let quote = if matches!(v.value, Value::SingleQuotedString(_)) { '\'' } else { '"' };
-                mysql_unescape(s, quote)
-                    .split(',')
-                    .all(|m| !LEXICAL_MODES.iter().any(|l| m.trim().eq_ignore_ascii_case(l)))
+                lexical_sql_mode(&mysql_unescape(s, quote)).is_none()
             }
             _ => false,
         },
@@ -406,7 +415,8 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
                 return Err(Refusal::new(
                     Reason::ForbiddenStatement,
                     "only session variables may be set, and sql_mode only to a literal without \
-                     ANSI, ANSI_QUOTES or NO_BACKSLASH_ESCAPES",
+                     ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, \
+                     MSSQL, DB2, POSTGRESQL, MAXDB)",
                 ));
             }
             rw.visit_subqueries(set, &Scope::new())?;

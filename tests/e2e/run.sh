@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end test: real MySQL in Docker, the proxy, and PHP mysqli as the client.
+# End-to-end test: a real database in Docker, the proxy, and PHP mysqli as the
+# client. TG_BACKEND=mariadb tests against MariaDB instead of MySQL (backend.sh).
 # Test-only credentials; nothing here is used outside this test.
 # Then runs cli.sh, the same kind of checks with the mysql command-line client.
 # Usage: tests/e2e/run.sh            (needs docker, php with mysqli, a release build)
@@ -10,14 +11,12 @@ WORK="$(mktemp -d)"
 TG="$ROOT/target/release/tenant-guard"
 [ -x "$TG" ] || TG="$TG.exe"
 PHP_EXT="$(dirname "$(command -v php)")/ext"
+. "$HERE/backend.sh"
 
-if ! docker ps --format '{{.Names}}' | grep -qx tg-test-mysql; then
-  docker run -d --name tg-test-mysql -p 127.0.0.1:33306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4 >/dev/null
-  until docker exec tg-test-mysql mysqladmin ping --silent >/dev/null 2>&1; do sleep 2; done
-  sleep 5
-fi
-docker exec -i tg-test-mysql mysql < "$HERE/schema.sql" 2>/dev/null || true
-docker exec -i tg-test-mysql mysql < "$HERE/seed.sql"
+echo "backend: $TG_BACKEND ($DB_CONTAINER)"
+start_db
+db < "$HERE/schema.sql" 2>/dev/null || true
+db < "$HERE/seed.sql"
 
 mkdir -p "$WORK/secrets"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/token.key"
@@ -28,9 +27,9 @@ salted() { echo "$1" | "$TG" hash-password | sed -n 's/^caching_sha2_hash = "\(.
 SHA2=$(salted app-test-pw)
 SHA2_RSA=$(salted rsa-test-pw)
 "$HERE/certs.sh" "$WORK"
-sed -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$SHA2|" -e "s|@SHA2_RSA@|$SHA2_RSA|" "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
+sed -e "s/127.0.0.1:33306/127.0.0.1:$DB_PORT/" -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$SHA2|" -e "s|@SHA2_RSA@|$SHA2_RSA|" "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
 # A second proxy that requires TLS from clients.
-sed -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$SHA2|" -e "s|@SHA2_RSA@|$SHA2_RSA|" -e 's/^required = false/required = true/' -e 's/33307/33327/' -e 's/39307/39327/' \
+sed -e "s/127.0.0.1:33306/127.0.0.1:$DB_PORT/" -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$SHA2|" -e "s|@SHA2_RSA@|$SHA2_RSA|" -e 's/^required = false/required = true/' -e 's/33307/33327/' -e 's/39307/39327/' \
   -e 's/audit.jsonl/audit-required.jsonl/' "$HERE/tenant-guard.toml.in" > "$WORK/required.toml"
 
 "$TG" -c "$WORK/tenant-guard.toml" run > "$WORK/proxy.log" 2>&1 &
@@ -51,5 +50,5 @@ php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/
   "$WORK/secrets/test-ca.pem" "$WORK/secrets/mysql-ca.pem"
 
 echo
-echo "With the mysql command-line client:"
+echo "With command-line clients:"
 "$HERE/cli.sh"

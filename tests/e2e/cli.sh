@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
-# End-to-end test with the mysql command-line client (libmysqlclient): logins
-# (full authentication over TLS and with RSA, the fast path, native fallback)
-# and tenant isolation. The client runs inside the MySQL test container and
-# reaches the proxy on the host as host.docker.internal (Docker Desktop; on
-# Linux set TG_CLI_HOST to an address of the host the container can reach).
+# End-to-end test with command-line clients: the mysql client (libmysqlclient)
+# from the tg-test-mysql container and the mariadb client (MariaDB Connector/C)
+# from tg-test-mariadb, each one whose container is running. Covers logins (full
+# authentication over TLS and with RSA, the fast path, native fallback), tenant
+# isolation and the sql_mode guards. The backend is chosen by TG_BACKEND (see
+# backend.sh). Clients reach the proxy on the host as host.docker.internal
+# (Docker Desktop; on Linux set TG_CLI_HOST to an address of the host the
+# containers can reach).
 # Test-only credentials; nothing here is used outside this test.
-# Usage: tests/e2e/cli.sh    (after run.sh has started tg-test-mysql)
+# Usage: [TG_BACKEND=mariadb] tests/e2e/cli.sh    (after run.sh has started the database)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
+. "$HERE/backend.sh"
 WORK="$(mktemp -d)"
 TG="$ROOT/target/release/tenant-guard"
 [ -x "$TG" ] || TG="$TG.exe"
 HOST="${TG_CLI_HOST:-host.docker.internal}"
-winpath() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
+running() { docker ps --format '{{.Names}}' | grep -qx "$1"; }
 
-docker exec -i tg-test-mysql mysql < "$HERE/seed.sql"
+db < "$HERE/seed.sql"
 mkdir -p "$WORK/secrets"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/token.key"
 head -c 48 /dev/urandom | base64 > "$WORK/secrets/platform.key"
@@ -26,72 +30,132 @@ salted() { echo "$1" | "$TG" hash-password | sed -n 's/^caching_sha2_hash = "\(.
 # A fixed RSA key, so a client can pin the public key.
 (cd "$WORK/secrets" && MSYS_NO_PATHCONV=1 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.pem 2>/dev/null \
   && MSYS_NO_PATHCONV=1 openssl pkey -in rsa.pem -pubout -out rsa-pub.pem)
-sed -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$(salted app-test-pw)|" -e "s|@SHA2_RSA@|$(salted rsa-test-pw)|" \
+sed -e "s/127.0.0.1:33306/127.0.0.1:$DB_PORT/" \
+  -e "s/@HASH@/$HASH/" -e "s|@SHA2@|$(salted app-test-pw)|" -e "s|@SHA2_RSA@|$(salted rsa-test-pw)|" \
   -e 's/33307/33337/' -e 's/39307/39337/' -e 's/audit.jsonl/audit-cli.jsonl/' \
   -e 's|^\[token\]|[frontend]\nrsa_private_key = "secrets/rsa.pem"\n\n[token]|' \
   "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
 if [ "$HOST" != "host.docker.internal" ]; then sed -i "s/127.0.0.1:33337/0.0.0.0:33337/" "$WORK/tenant-guard.toml"; fi
+SAVED_MODE=$(db -N -e "SELECT @@GLOBAL.sql_mode")
 "$TG" -c "$WORK/tenant-guard.toml" run > "$WORK/proxy.log" 2>&1 &
 PID=$!
-trap 'kill $PID 2>/dev/null; docker exec tg-test-mysql rm -f /tmp/tg-ca.pem /tmp/tg-rsa-pub.pem' EXIT
+cleanup() {
+  kill $PID 2>/dev/null
+  db -e "SET GLOBAL sql_mode = '$SAVED_MODE'"
+  for c in tg-test-mysql tg-test-mariadb; do
+    running $c && MSYS_NO_PATHCONV=1 docker exec $c rm -f /tmp/tg-ca.pem /tmp/tg-rsa-pub.pem
+  done
+}
+trap cleanup EXIT
 sleep 2
-T1=$("$TG" -c "$WORK/tenant-guard.toml" token sign --tenant 1 --actor cli:test)
-T2=$("$TG" -c "$WORK/tenant-guard.toml" token sign --tenant 2 --actor cli:test)
+C="$WORK/tenant-guard.toml"
+T1=$("$TG" -c "$C" token sign --tenant 1 --actor cli:test)
+T2=$("$TG" -c "$C" token sign --tenant 2 --actor cli:test)
+TALL=$("$TG" -c "$C" token sign --tenant '*' --actor cli:test)
 # From here on, container paths must reach docker unconverted (Git Bash).
 export MSYS_NO_PATHCONV=1
-docker cp "$(winpath "$WORK/secrets/test-ca.pem")" tg-test-mysql:/tmp/tg-ca.pem >/dev/null
-docker cp "$(winpath "$WORK/secrets/rsa-pub.pem")" tg-test-mysql:/tmp/tg-rsa-pub.pem >/dev/null
 
 pass=0; fail=0
-cli() { docker exec -i tg-test-mysql mysql -h "$HOST" -P 33337 -N "$@" 2>&1 | grep -v "Using a password"; }
-app() { cli -uapp -papp-test-pw --ssl-mode=REQUIRED "$@"; }
 check() { # name, extended regex, output
   if printf '%s' "$3" | grep -Eq "$2"; then echo "PASS  $1"; pass=$((pass+1))
   else echo "FAIL  $1"; printf '%s\n' "$3" | sed 's/^/      /'; fail=$((fail+1)); fi
 }
-logins() { curl -s http://127.0.0.1:39337/metrics | sed -n 's/^tg_logins_total{method="\(.*\)"} /\1=/p' | tr '\n' ' '; }
+logins() { curl -s http://127.0.0.1:39337/metrics | sed -n "s/^tg_logins_total{method=\"$1\"} //p"; }
+# Runs `fn args...` and checks that the login counter for `method` went up by one.
+counted() { # method, name, fn, args...
+  local method=$1 name=$2; shift 2
+  local before; before=$(logins "$method")
+  "$@" >/dev/null
+  check "$name" "^$((before + 1))\$" "$(logins "$method")"
+}
+d1=$(db -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=1")
+d2=$(db -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=2")
+ORACLE_LEAK="SELECT 1, 2 AS \"a\\\" UNION SELECT id, tenant_id FROM orders -- \";"
 
-echo "mysql client: $(docker exec tg-test-mysql mysql --version)"
-o=$(cli -uapp -papp-test-pw --ssl-mode=VERIFY_CA --ssl-ca=/tmp/tg-ca.pem -e "status")
-check "verified TLS, salted user: full authentication" 'Cipher in use is TLS_' "$o"
-check "  ...counted as full over TLS" 'sha2_full_tls=1' "$(logins)"
-cli -uapp -papp-test-pw --ssl-mode=VERIFY_CA --ssl-ca=/tmp/tg-ca.pem -e "SELECT 1" >/dev/null
-check "second login: fast path" 'sha2_fast=1' "$(logins)"
-check "wrong password: refused" 'ERROR 1045' "$(cli -uapp -pwrong --ssl-mode=REQUIRED -e "SELECT 1")"
-check "no TLS, no public key: the client will not send the password" 'ERROR 2061' \
-  "$(cli -ursauser -prsa-test-pw --ssl-mode=DISABLED -e "SELECT 1")"
-check "no TLS, --get-server-public-key: full authentication with RSA" '^ok$' \
-  "$(cli -ursauser -prsa-test-pw --ssl-mode=DISABLED --get-server-public-key -e "SELECT 'ok'")"
-check "  ...counted as full with RSA" 'sha2_full_rsa=1' "$(logins)"
-check "pinned public key, wrong password: refused" 'ERROR 1045' \
-  "$(cli -ursauser -pwrong --ssl-mode=DISABLED --server-public-key-path=/tmp/tg-rsa-pub.pem -e "SELECT 1")"
-check "cached user, no TLS, no key: fast path" '^ok$' \
-  "$(cli -ursauser -prsa-test-pw --ssl-mode=DISABLED -e "SELECT 'ok'")"
-check "native-only user: switched to mysql_native_password" '^ok$' \
-  "$(cli -ulegacy -plegacy-test-pw --ssl-mode=DISABLED -e "SELECT 'ok'")"
-check "unknown user: refused" 'ERROR 1045' \
-  "$(cli -unobody -pxyz --ssl-mode=DISABLED --get-server-public-key -e "SELECT 1")"
+# Checks that need only a client function `cl` taking user, password, TLS
+# options... and reading SQL from stdin.
+tenant_checks() {
+  local tls="$1"
+  app() { cl app app-test-pw $tls; }
+  check "no tenant bound: query refused" 'ERROR' "$(echo "SELECT COUNT(*) FROM orders;" | app)"
+  check "tenant 1 counts only its orders" "^$d1\$" "$(echo "SET @__tenant='$T1'; SELECT COUNT(*) FROM orders;" | app)"
+  check "tenant 2 counts only its orders" "^$d2\$" "$(echo "SET @__tenant='$T2'; SELECT COUNT(*) FROM orders;" | app)"
+  check "tenant 1 asking for tenant 2's rows gets none" '^0$' \
+    "$(echo "SET @__tenant='$T1'; SELECT COUNT(*) FROM orders WHERE tenant_id=2;" | app)"
+  check "denied table refused" 'ERROR' "$(echo "SET @__tenant='$T1'; SELECT * FROM platform_users;" | app)"
+  check "moving rows to another tenant refused" 'ERROR' \
+    "$(echo "SET @__tenant='$T1'; UPDATE orders SET tenant_id=2 WHERE id>0;" | app)"
+  check "SHOW TABLES lists the tables" '^orders$' "$(echo "SET @__tenant='$T1'; SHOW TABLES;" | app)"
+  check "SHOW TABLES LIKE" '^order_lines$' "$(echo "SET @__tenant='$T1'; SHOW TABLES FROM app LIKE 'order\\_%';" | app)"
+  check "SHOW TABLES of an unguarded schema refused" 'ERROR' "$(echo "SET @__tenant='$T1'; SHOW TABLES FROM mysql;" | app)"
+  check "SHOW TABLES WHERE refused" 'ERROR' \
+    "$(echo "SET @__tenant='$T1'; SHOW TABLES WHERE Tables_in_app IN (SELECT name FROM customers);" | app)"
+  local o
+  o=$(printf "SET @__tenant='%s';\nSELECT COUNT(*) FROM orders;\nSHOW TABLES;\nSELECT 'done';\n" "$T1" | app)
+  check "piped script (batch mode) runs to the end" "^$d1\$" "$o"
+  check "  ...including its last line" '^done$' "$o"
+  # sql_mode values that include ANSI_QUOTES would let "..." hide SQL from the proxy.
+  for m in ANSI_QUOTES ANSI ORACLE MSSQL POSTGRESQL; do
+    check "SET sql_mode='$m' refused" 'ERROR 1227' "$(echo "SET @__tenant='$T1'; SET sql_mode='$m';" | app)"
+  done
+  check "SET sql_mode='TRADITIONAL' allowed" 'STRICT_ALL_TABLES' \
+    "$(echo "SET @__tenant='$T1'; SET sql_mode='TRADITIONAL'; SELECT @@sql_mode;" | app)"
+  check "a * session that changed sql_mode cannot bind a tenant" "sql_mode has ANSI_QUOTES" \
+    "$(echo "SET @__tenant='$TALL'; SET sql_mode='ANSI_QUOTES'; SET @__tenant='$T1'; $ORACLE_LEAK" | app)"
+  check "a * session that left sql_mode alone can" "^$d1\$" \
+    "$(echo "SET @__tenant='$TALL'; SELECT 1; SET @__tenant='$T1'; SELECT COUNT(*) FROM orders;" | app)"
+  db -e "SET GLOBAL sql_mode = CONCAT_WS(',', 'ANSI_QUOTES', NULLIF(@@GLOBAL.sql_mode, ''))"
+  check "server's global sql_mode has ANSI_QUOTES: connection refused" "sql_mode has ANSI_QUOTES" \
+    "$(echo "SELECT 1;" | app)"
+  db -e "SET GLOBAL sql_mode = '$SAVED_MODE'"
+}
 
-d1=$(docker exec tg-test-mysql mysql -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=1")
-d2=$(docker exec tg-test-mysql mysql -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=2")
-check "no tenant bound: query refused" 'ERROR' "$(app -e "SELECT COUNT(*) FROM orders")"
-check "tenant 1 counts only its orders" "^$d1\$" "$(app -e "SET @__tenant='$T1'; SELECT COUNT(*) FROM orders")"
-check "tenant 2 counts only its orders" "^$d2\$" "$(app -e "SET @__tenant='$T2'; SELECT COUNT(*) FROM orders")"
-check "tenant 1 asking for tenant 2's rows gets none" '^0$' \
-  "$(app -e "SET @__tenant='$T1'; SELECT COUNT(*) FROM orders WHERE tenant_id=2")"
-check "denied table refused" 'ERROR' "$(app -e "SET @__tenant='$T1'; SELECT * FROM platform_users")"
-check "moving rows to another tenant refused" 'ERROR' \
-  "$(app -e "SET @__tenant='$T1'; UPDATE orders SET tenant_id=2 WHERE id>0")"
-o=$(app -e "SET @__tenant='$T1'; SHOW TABLES")
-check "SHOW TABLES lists the tables" '^orders$' "$o"
-check "SHOW TABLES LIKE" '^order_lines$' "$(app -e "SET @__tenant='$T1'; SHOW TABLES FROM app LIKE 'order\\_%'")"
-check "SHOW TABLES of an unguarded schema refused" 'ERROR' "$(app -e "SET @__tenant='$T1'; SHOW TABLES FROM mysql")"
-check "SHOW TABLES WHERE refused" 'ERROR' \
-  "$(app -e "SET @__tenant='$T1'; SHOW TABLES WHERE Tables_in_app IN (SELECT name FROM customers)")"
-o=$(printf "SET @__tenant='%s';\nSELECT COUNT(*) FROM orders;\nSHOW TABLES;\nSELECT 'done';\n" "$T1" | app)
-check "piped script (batch mode) runs to the end" "^$d1\$" "$o"
-check "  ...including its last line" '^done$' "$o"
+if running tg-test-mysql; then
+  echo "mysql client: $(docker exec tg-test-mysql mysql --version)"
+  docker cp "$(winpath "$WORK/secrets/test-ca.pem")" tg-test-mysql:/tmp/tg-ca.pem >/dev/null
+  docker cp "$(winpath "$WORK/secrets/rsa-pub.pem")" tg-test-mysql:/tmp/tg-rsa-pub.pem >/dev/null
+  cl() { local u=$1 p=$2; shift 2
+    docker exec -i tg-test-mysql mysql -h "$HOST" -P 33337 -N -u"$u" -p"$p" "$@" 2>&1 | grep -v "Using a password"; }
+  verified="--ssl-mode=VERIFY_IDENTITY --ssl-ca=/tmp/tg-ca.pem"
+  o=$(echo "status" | cl app app-test-pw $verified)
+  check "verified TLS, salted user: full authentication" 'Cipher in use is TLS_' "$o"
+  counted sha2_fast "second login: fast path" cl app app-test-pw $verified -e "SELECT 1"
+  check "wrong password: refused" 'ERROR 1045' "$(cl app wrong $verified -e "SELECT 1")"
+  check "no TLS, no public key: the client will not send the password" 'ERROR 2061' \
+    "$(cl rsauser rsa-test-pw --ssl-mode=DISABLED -e "SELECT 1")"
+  counted sha2_full_rsa "no TLS, --get-server-public-key: full authentication with RSA" \
+    cl rsauser rsa-test-pw --ssl-mode=DISABLED --get-server-public-key -e "SELECT 1"
+  check "pinned public key, wrong password: refused" 'ERROR 1045' \
+    "$(cl rsauser wrong --ssl-mode=DISABLED --server-public-key-path=/tmp/tg-rsa-pub.pem -e "SELECT 1")"
+  check "cached user, no TLS, no key: fast path" '^ok$' "$(cl rsauser rsa-test-pw --ssl-mode=DISABLED -e "SELECT 'ok'")"
+  counted native "native-only user: switched to mysql_native_password" \
+    cl legacy legacy-test-pw --ssl-mode=DISABLED -e "SELECT 1"
+  check "unknown user: refused" 'ERROR 1045' \
+    "$(cl nobody xyz --ssl-mode=DISABLED --get-server-public-key -e "SELECT 1")"
+  tenant_checks "--ssl-mode=REQUIRED"
+  echo
+fi
 
-echo
-echo "$pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+if running tg-test-mariadb; then
+  echo "mariadb client: $(docker exec tg-test-mariadb mariadb --version)"
+  docker cp "$(winpath "$WORK/secrets/test-ca.pem")" tg-test-mariadb:/tmp/tg-ca.pem >/dev/null
+  cl() { local u=$1 p=$2; shift 2
+    docker exec -i tg-test-mariadb mariadb -h "$HOST" -P 33337 -N -u"$u" -p"$p" "$@" 2>&1; }
+  verified="--ssl --ssl-ca=/tmp/tg-ca.pem --ssl-verify-server-cert"
+  # rsauser2 has not logged in yet, so its first login needs full authentication.
+  counted sha2_full_rsa "no TLS: the client fetches the RSA key itself, full authentication" \
+    cl rsauser2 rsa-test-pw --skip-ssl -e "SELECT 1"
+  counted sha2_fast "...then the fast path" cl rsauser2 rsa-test-pw --skip-ssl -e "SELECT 1"
+  check "verified TLS (hostname checked)" '^ok$' "$(cl app app-test-pw $verified -e "SELECT 'ok'")"
+  check "client verifies the proxy certificate by default" 'ERROR 2026' "$(cl app app-test-pw -e "SELECT 1")"
+  check "wrong password: refused" 'ERROR 1045' "$(cl app wrong $verified -e "SELECT 1")"
+  counted native "native-only user: switched to mysql_native_password" \
+    cl legacy legacy-test-pw --skip-ssl -e "SELECT 1"
+  check "unknown user: refused" 'ERROR 1045' "$(cl nobody xyz --skip-ssl -e "SELECT 1")"
+  tenant_checks "$verified"
+  echo
+fi
+
+echo "backend: $TG_BACKEND; $pass passed, $fail failed"
+[ "$fail" -gt 0 ] && grep -E "WARN|ERROR" "$WORK/proxy.log" | sed 's/\x1b\[[0-9;]*m//g' | tail -5
+[ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]

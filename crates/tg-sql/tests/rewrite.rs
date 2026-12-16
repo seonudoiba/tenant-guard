@@ -270,6 +270,12 @@ fn string_escapes_survive_rewriting() {
         "SET @@sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')",
         "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE'",
         "SET @@session.sql_mode = 'ansi_quotes'",
+        "SET sql_mode = 'ORACLE'",
+        "SET sql_mode = 'STRICT_ALL_TABLES, mssql'",
+        "SET SESSION sql_mode = 'POSTGRESQL'",
+        "SET sql_mode = 'DB2'",
+        "SET sql_mode = 'MAXDB'",
+        "SET sql_mode = ORACLE",
         "SET sql_mode = DEFAULT",
         "SET sql_mode = @saved",
         "SET NAMES utf8mb4, sql_mode = 'TRADITIONAL'",
@@ -362,4 +368,20 @@ fn show_tables() {
         "SHOW CREATE TABLE orders",
         "SHOW DATABASES",
     ]));
+}
+
+#[test]
+fn lexical_sql_modes() {
+    use tg_sql::lexical_sql_mode;
+    // What MariaDB reports after SET sql_mode = 'ORACLE'.
+    let oracle = "PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ORACLE,NO_KEY_OPTIONS,NO_TABLE_OPTIONS,NO_FIELD_OPTIONS";
+    assert_eq!(lexical_sql_mode(oracle), Some("ANSI_QUOTES"));
+    assert_eq!(lexical_sql_mode("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"), Some("NO_BACKSLASH_ESCAPES"));
+    assert_eq!(lexical_sql_mode("mssql"), Some("MSSQL"));
+    // MySQL 8 and MariaDB defaults are fine, and so is PIPES_AS_CONCAT (an
+    // operator, not a change in where tokens end).
+    assert_eq!(lexical_sql_mode("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"), None);
+    assert_eq!(lexical_sql_mode("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"), None);
+    assert_eq!(lexical_sql_mode("PIPES_AS_CONCAT"), None);
+    assert_eq!(lexical_sql_mode(""), None);
 }

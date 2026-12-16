@@ -1,6 +1,6 @@
 ---
 source: crates/tg-sql/tests/rewrite.rs
-expression: "run(&[r\"SELECT * FROM orders WHERE a = 'x\\\\' OR b = ') OR 1=1 -- '\",\nr\"SELECT * FROM orders WHERE a = 'it''s' AND b = 'x\\'y' AND c = 'tab\\tnl\\n'\",\nr#\"SELECT * FROM orders WHERE a = \"dq\\\\n\" AND b = 'é'\"#,\nr\"INSERT INTO customers (name) VALUES ('back\\\\slash')\",\n\"SELECT 1 /*! , (SELECT email FROM platform_users) */\",\n\"SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders\",\n\"SET sql_mode = 'NO_BACKSLASH_ESCAPES'\", \"SET SESSION sql_mode = 'ANSI'\",\n\"SET @@sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')\",\n\"SET sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE'\",\n\"SET @@session.sql_mode = 'ansi_quotes'\", \"SET sql_mode = DEFAULT\",\n\"SET sql_mode = @saved\", \"SET NAMES utf8mb4, sql_mode = 'TRADITIONAL'\",\n\"SET NAMES utf8mb4, sql_mode = 'TRADITIONAL,NO_BACKSLASH_ESCAPES'\",])"
+expression: "run(&[r\"SELECT * FROM orders WHERE a = 'x\\\\' OR b = ') OR 1=1 -- '\",\nr\"SELECT * FROM orders WHERE a = 'it''s' AND b = 'x\\'y' AND c = 'tab\\tnl\\n'\",\nr#\"SELECT * FROM orders WHERE a = \"dq\\\\n\" AND b = 'é'\"#,\nr\"INSERT INTO customers (name) VALUES ('back\\\\slash')\",\n\"SELECT 1 /*! , (SELECT email FROM platform_users) */\",\n\"SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders\",\n\"SET sql_mode = 'NO_BACKSLASH_ESCAPES'\", \"SET SESSION sql_mode = 'ANSI'\",\n\"SET @@sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')\",\n\"SET sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE'\",\n\"SET @@session.sql_mode = 'ansi_quotes'\", \"SET sql_mode = 'ORACLE'\",\n\"SET sql_mode = 'STRICT_ALL_TABLES, mssql'\",\n\"SET SESSION sql_mode = 'POSTGRESQL'\", \"SET sql_mode = 'DB2'\",\n\"SET sql_mode = 'MAXDB'\", \"SET sql_mode = ORACLE\", \"SET sql_mode = DEFAULT\",\n\"SET sql_mode = @saved\", \"SET NAMES utf8mb4, sql_mode = 'TRADITIONAL'\",\n\"SET NAMES utf8mb4, sql_mode = 'TRADITIONAL,NO_BACKSLASH_ESCAPES'\",])"
 ---
 SELECT * FROM orders WHERE a = 'x\\' OR b = ') OR 1=1 -- '
   => REWRITE SELECT * FROM orders WHERE (a = 'x\\' OR b = ') OR 1=1 -- ') AND orders.tenant_id = 42
@@ -21,25 +21,43 @@ SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders
   => REWRITE SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders WHERE orders.tenant_id = 42
 
 SET sql_mode = 'NO_BACKSLASH_ESCAPES'
-  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI, ANSI_QUOTES or NO_BACKSLASH_ESCAPES
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
 
 SET SESSION sql_mode = 'ANSI'
-  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI, ANSI_QUOTES or NO_BACKSLASH_ESCAPES
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
 
 SET @@sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')
-  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI, ANSI_QUOTES or NO_BACKSLASH_ESCAPES
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
 
 SET sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE'
   => PASS
 
 SET @@session.sql_mode = 'ansi_quotes'
-  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI, ANSI_QUOTES or NO_BACKSLASH_ESCAPES
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
+
+SET sql_mode = 'ORACLE'
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
+
+SET sql_mode = 'STRICT_ALL_TABLES, mssql'
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
+
+SET SESSION sql_mode = 'POSTGRESQL'
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
+
+SET sql_mode = 'DB2'
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
+
+SET sql_mode = 'MAXDB'
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
+
+SET sql_mode = ORACLE
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
 
 SET sql_mode = DEFAULT
   => PASS
 
 SET sql_mode = @saved
-  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI, ANSI_QUOTES or NO_BACKSLASH_ESCAPES
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
 
 SET NAMES utf8mb4, sql_mode = 'TRADITIONAL'
   => REFUSE unparseable: sql parser error: Expected: end of statement, found: , at Line: 1, Column: 18

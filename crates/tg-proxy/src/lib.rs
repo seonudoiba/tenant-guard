@@ -155,6 +155,8 @@ pub enum ProxyError {
     Protocol(#[from] tg_protocol::ProtocolError),
     #[error("the backend session has NO_BACKSLASH_ESCAPES in sql_mode; tenant-guard cannot parse SQL safely")]
     NoBackslashEscapes,
+    #[error("the backend session's sql_mode has {0}, which changes how SQL is read; tenant-guard cannot parse SQL safely")]
+    LexicalSqlMode(&'static str),
 }
 
 /// Accepts connections until the listener fails.

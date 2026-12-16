@@ -125,6 +125,13 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
         client.write_flush(accepted.next_seq, &err_packet(1105, "HY000", msg)).await?;
         return Err(ProxyError::NoBackslashEscapes);
     }
+    // ANSI_QUOTES has no status flag: ask. This also covers a server whose
+    // global sql_mode has it.
+    if let Err(e) = check_sql_mode(&mut backend, accepted.capabilities & info.capabilities).await {
+        let msg = format!("tenant-guard: {e}");
+        client.write_flush(accepted.next_seq, &err_packet(1105, "HY000", &msg)).await?;
+        return Err(e);
+    }
     finish_accept(&mut client, accepted.next_seq).await?;
 
     let mut s = Session {
@@ -142,6 +149,16 @@ pub async fn run(stream: TcpStream, conn_id: u32, shared: &Shared) -> R<()> {
         last_cache: std::cell::Cell::new(CacheResult::Disabled),
     };
     s.command_loop().await
+}
+
+/// Fails if the backend session's sql_mode changes how SQL is read.
+async fn check_sql_mode(backend: &mut Io, caps: u32) -> R<()> {
+    let rows = tg_protocol::client::query(backend, caps, "SELECT @@SESSION.sql_mode").await?;
+    let mode = rows.first().and_then(|r| r.first()).cloned().flatten().unwrap_or_default();
+    match tg_sql::lexical_sql_mode(&mode) {
+        Some(m) => Err(ProxyError::LexicalSqlMode(m)),
+        None => Ok(()),
+    }
 }
 
 impl Session<'_> {
@@ -186,6 +203,9 @@ impl Session<'_> {
                     self.forward_simple(&p.payload).await?;
                     self.binding = None;
                     self.stmts.clear();
+                    // The reset restores the server's global sql_mode, which may
+                    // have changed since the session began.
+                    check_sql_mode(&mut self.backend, self.caps).await?;
                 }
                 com::SET_OPTION => {
                     // 0 = MYSQL_OPTION_MULTI_STATEMENTS_ON
@@ -334,6 +354,17 @@ impl Session<'_> {
             .and_then(|b| self.check_switch(&b).map(|_| b));
         match result {
             Ok(b) => {
+                // A `*` session's SQL passes unchecked, sql_mode included. Before
+                // its connection serves anything narrower, make sure the server
+                // still reads SQL the way the rewriter does.
+                let from_all = matches!(self.binding.as_ref().map(|o| &o.tenant), Some(Tenant::All));
+                if from_all && b.tenant != Tenant::All {
+                    if let Err(e) = check_sql_mode(&mut self.backend, self.caps).await {
+                        let msg = format!("tenant-guard: {e}");
+                        self.client.write_flush(1, &err_packet(1105, "HY000", &msg)).await?;
+                        return Err(e);
+                    }
+                }
                 let changed = self.binding.as_ref().map(|old| old.tenant != b.tenant).unwrap_or(true);
                 self.binding = Some(b);
                 if changed {
