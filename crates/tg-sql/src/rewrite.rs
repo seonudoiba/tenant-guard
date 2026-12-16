@@ -245,13 +245,17 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
     let outcome = match ctx.tenant {
         Tenant::All => Outcome::Pass,
         Tenant::AllReadOnly => {
-            if is_read_only(&stmt) && !sequence::writes(&stmt) {
-                Outcome::Pass
-            } else {
+            if !is_read_only(&stmt) || sequence::writes(&stmt) {
                 Outcome::Refuse(Refusal::new(
                     Reason::ReadonlyPlatform,
                     "read-only platform session cannot write",
                 ))
+            } else if let Err(r) = check_functions(&stmt, ctx.mariadb) {
+                // A stored function can write, so read-only sessions, like tenant
+                // sessions, may call only built-in functions.
+                Outcome::Refuse(r)
+            } else {
+                Outcome::Pass
             }
         }
         Tenant::One(id) => match rewrite_for_tenant(&mut stmt, ctx, id) {

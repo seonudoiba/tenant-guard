@@ -16,6 +16,21 @@ UPDATE orders SET paid = 1
 DROP TABLE orders
   => PASS
 
+SELECT COUNT(*), MAX(total), NOW() FROM orders
+  => PASS
+
+SELECT report_total(id) FROM orders
+  => PASS
+
+SELECT app.leak() FROM orders
+  => PASS
+
+SELECT * FROM orders WHERE id IN (SELECT archive_row(id) FROM invoices)
+  => PASS
+
+SELECT LOAD_FILE('/etc/passwd')
+  => PASS
+
 ## *:ro
 
 SELECT * FROM orders
@@ -29,3 +44,18 @@ UPDATE orders SET paid = 1
 
 DROP TABLE orders
   => REFUSE readonly_platform: read-only platform session cannot write
+
+SELECT COUNT(*), MAX(total), NOW() FROM orders
+  => PASS
+
+SELECT report_total(id) FROM orders
+  => REFUSE unknown_function: `report_total` is not a built-in function
+
+SELECT app.leak() FROM orders
+  => REFUSE unknown_function: `app.leak` is not a built-in function
+
+SELECT * FROM orders WHERE id IN (SELECT archive_row(id) FROM invoices)
+  => REFUSE unknown_function: `archive_row` is not a built-in function
+
+SELECT LOAD_FILE('/etc/passwd')
+  => REFUSE unknown_function: `LOAD_FILE` is not a built-in function

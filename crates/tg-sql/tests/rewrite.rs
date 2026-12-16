@@ -222,6 +222,12 @@ fn platform_sessions() {
         "SELECT * FROM platform_users",
         "UPDATE orders SET paid = 1",
         "DROP TABLE orders",
+        // A stored function can write, so *:ro allows only built-in functions.
+        "SELECT COUNT(*), MAX(total), NOW() FROM orders",
+        "SELECT report_total(id) FROM orders",
+        "SELECT app.leak() FROM orders",
+        "SELECT * FROM orders WHERE id IN (SELECT archive_row(id) FROM invoices)",
+        "SELECT LOAD_FILE('/etc/passwd')",
     ];
     let mut out = String::from("## *\n\n");
     out.push_str(&run_with(&cases, &Tenant::All, false));

@@ -52,6 +52,7 @@ C="$WORK/tenant-guard.toml"
 T1=$("$TG" -c "$C" token sign --tenant 1 --actor cli:test)
 T2=$("$TG" -c "$C" token sign --tenant 2 --actor cli:test)
 TALL=$("$TG" -c "$C" token sign --tenant '*' --actor cli:test)
+TRO=$("$TG" -c "$C" token sign --tenant '*:ro' --actor cli:test)
 # From here on, container paths must reach docker unconverted (Git Bash).
 export MSYS_NO_PATHCONV=1
 
@@ -105,6 +106,10 @@ tenant_checks() {
     "$(echo "SET @__tenant='$TALL'; SET sql_mode='ANSI_QUOTES'; SET @__tenant='$T1'; $ORACLE_LEAK" | app)"
   check "a * session that left sql_mode alone can" "^$d1\$" \
     "$(echo "SET @__tenant='$TALL'; SELECT 1; SET @__tenant='$T1'; SELECT COUNT(*) FROM orders;" | app)"
+  check "*:ro reads every tenant" "^$(db -N -e "SELECT COUNT(*) FROM app.orders")\$" \
+    "$(echo "SET @__tenant='$TRO'; SELECT COUNT(*) FROM orders;" | app)"
+  check "*:ro may not call a stored function (it could write)" 'tenant-guard: unknown_function' \
+    "$(echo "SET @__tenant='$TRO'; SELECT tg_report(id) FROM orders;" | app)"
   db -e "SET GLOBAL sql_mode = CONCAT_WS(',', 'ANSI_QUOTES', NULLIF(@@GLOBAL.sql_mode, ''))"
   check "server's global sql_mode has ANSI_QUOTES: connection refused" "sql_mode has ANSI_QUOTES" \
     "$(echo "SELECT 1;" | app)"
