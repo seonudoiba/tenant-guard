@@ -10,6 +10,10 @@ CREATE TABLE orders (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, 
 CREATE TABLE order_lines (id INT PRIMARY KEY AUTO_INCREMENT, order_id INT NOT NULL, qty INT, KEY(order_id));
 CREATE TABLE invoices (id INT PRIMARY KEY AUTO_INCREMENT, tenant_id INT NOT NULL, order_id INT, amount DECIMAL(10,2),
   FOREIGN KEY (tenant_id) REFERENCES tenants(id));
+-- Per-tenant counters, the MySQL stand-in for a sequence (bench.php):
+-- UPDATE counters SET n = LAST_INSERT_ID(n + 1) WHERE name = 'invoice'.
+CREATE TABLE counters (tenant_id INT NOT NULL, name VARCHAR(30) NOT NULL, n BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, name), FOREIGN KEY (tenant_id) REFERENCES tenants(id));
 CREATE TABLE countries (code CHAR(2) PRIMARY KEY, name VARCHAR(50));
 CREATE TABLE sessions (id VARCHAR(40) PRIMARY KEY, payload TEXT);
 CREATE TABLE platform_users (id INT PRIMARY KEY, email VARCHAR(80));

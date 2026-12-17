@@ -43,6 +43,12 @@ foreach (array_slice($argv, 2) as $spec) {
         )->fetch_all(),
         'update one row' => fn($i) => $db->query('UPDATE orders SET paid = 0 WHERE id = ' . (1000 + $i % 500) . $t('tenant_id')),
     ];
+    // A per-tenant counter in a table, as on MySQL, which has no sequences: two
+    // round trips, the UPDATE filtered to the tenant like any other.
+    $targets[$label]['counter, 2 stmts'] = function ($i) use ($db, $t) {
+        $db->query("UPDATE counters SET n = LAST_INSERT_ID(n + 1) WHERE name = 'invoice'" . $t('tenant_id'));
+        return $db->query('SELECT LAST_INSERT_ID()')->fetch_all();
+    };
     if (getenv('TG_BACKEND') === 'mariadb') {
         // Through the proxy, invoice_seq is renamed to tenant 1's invoice_seq_1.
         $seq = $proxy ? 'invoice_seq' : 'invoice_seq_1';

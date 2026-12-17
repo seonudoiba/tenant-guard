@@ -52,7 +52,7 @@ default_column = "tenant_id"
 databases = ["app"]
 
 [tables]
-tenant = ["orders", "customers", "invoices"]
+tenant = ["orders", "customers", "invoices", "counters"]
 global = ["countries"]
 shared = ["sessions"]
 deny = ["platform_users"]
