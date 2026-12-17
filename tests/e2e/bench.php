@@ -1,5 +1,6 @@
 <?php
-// Latency of the same statements sent directly to MySQL and through tenant-guard.
+// Latency of the same statements sent directly to the database and through
+// tenant-guard. With TG_BACKEND=mariadb it adds a per-tenant sequence.
 // Usage: php bench.php <iterations> <label>=<port>:<user>:<password>:<token or -> ...
 // The first target is the baseline. Each iteration runs the statement once on
 // every target in turn, so noise on the machine falls on all of them alike.
@@ -42,6 +43,11 @@ foreach (array_slice($argv, 2) as $spec) {
         )->fetch_all(),
         'update one row' => fn($i) => $db->query('UPDATE orders SET paid = 0 WHERE id = ' . (1000 + $i % 500) . $t('tenant_id')),
     ];
+    if (getenv('TG_BACKEND') === 'mariadb') {
+        // Through the proxy, invoice_seq is renamed to tenant 1's invoice_seq_1.
+        $seq = $proxy ? 'invoice_seq' : 'invoice_seq_1';
+        $targets[$label]['per-tenant NEXTVAL'] = fn($i) => $db->query("SELECT NEXTVAL($seq)")->fetch_all();
+    }
 }
 
 $labels = array_keys($targets);

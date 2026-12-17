@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Added latency: the same statements directly against MySQL and through
-# tenant-guard, with and without the plan cache. Uses the tg-test-mysql container
-# that run.sh starts. Test-only credentials.
-# Usage: tests/e2e/bench.sh [iterations]      (default 3000)
+# Added latency: the same statements directly against the database and through
+# tenant-guard, with and without the plan cache. TG_BACKEND=mariadb measures
+# MariaDB instead of MySQL (backend.sh). Test-only credentials.
+# Usage: [TG_BACKEND=mariadb] tests/e2e/bench.sh [iterations]      (default 3000)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
@@ -11,15 +11,20 @@ WORK="$(mktemp -d)"
 TG="$ROOT/target/release/tenant-guard"
 [ -x "$TG" ] || TG="$TG.exe"
 PHP=(php -d extension_dir="$(dirname "$(command -v php)")/ext" -d extension=mysqli)
+. "$HERE/backend.sh"
+export TG_BACKEND
 
-docker exec -i tg-test-mysql mysql < "$HERE/schema.sql"
-docker exec -i tg-test-mysql mysql < "$HERE/seed.sql"
-# 500 orders for tenant 1, two lines each.
-docker exec -i tg-test-mysql mysql app <<'SQL'
-SET SESSION cte_max_recursion_depth = 1000;
+echo "backend: $TG_BACKEND ($DB_CONTAINER)" >&2
+start_db
+db < "$HERE/schema.sql"
+if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+db < "$HERE/seed.sql"
+# 500 orders for tenant 1, two lines each. (The CTE sits in a derived table,
+# which MySQL and MariaDB both accept after INSERT.)
+db app <<'SQL'
 INSERT INTO orders (id, tenant_id, customer_id, total, country)
-  WITH RECURSIVE s(n) AS (SELECT 1000 UNION ALL SELECT n + 1 FROM s WHERE n < 1499)
-  SELECT n, 1, IF(n % 2, 10, 11), n % 97, IF(n % 3, 'NG', 'GH') FROM s;
+  SELECT n, 1, IF(n % 2, 10, 11), n % 97, IF(n % 3, 'NG', 'GH')
+  FROM (WITH RECURSIVE s(n) AS (SELECT 1000 UNION ALL SELECT n + 1 FROM s WHERE n < 1499) SELECT n FROM s) AS s;
 INSERT INTO order_lines (order_id, qty) SELECT id, 1 FROM orders WHERE id >= 1000;
 INSERT INTO order_lines (order_id, qty) SELECT id, 2 FROM orders WHERE id >= 1000;
 SQL
@@ -35,7 +40,7 @@ SHA2=$("${PHP[@]}" -r 'echo hash("sha256", hash("sha256", "app-test-pw", true));
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
 start_proxy() { # $1 = name, $2 = port, $3 = admin port, $4 = plan cache MiB
-  sed -e "s/@HASH@/$HASH/" -e "s/@SHA2@/$SHA2/" -e "s/@SHA2_RSA@/$SHA2/" -e "s/127.0.0.1:33307/127.0.0.1:$2/" -e "s/127.0.0.1:39307/127.0.0.1:$3/" \
+  sed -e "s/127.0.0.1:33306/127.0.0.1:$DB_PORT/" -e "s/@HASH@/$HASH/" -e "s/@SHA2@/$SHA2/" -e "s/@SHA2_RSA@/$SHA2/" -e "s/127.0.0.1:33307/127.0.0.1:$2/" -e "s/127.0.0.1:39307/127.0.0.1:$3/" \
     -e "s/audit.jsonl/audit.$1.jsonl/" "$HERE/tenant-guard.toml.in" > "$WORK/$1.toml"
   printf '\n[limits]\nplan_cache_mb = %s\n' "$4" >> "$WORK/$1.toml"
   "$TG" -c "$WORK/$1.toml" run > "$WORK/$1.log" 2>&1 &
@@ -47,18 +52,18 @@ sleep 2
 TOKEN=$("$TG" -c "$WORK/cached.toml" token sign --tenant 1)
 
 RESULT=$("${PHP[@]}" "$HERE/bench.php" "$N" \
-  "direct=33306:tenant_guard:tg-backend-test:-" \
+  "direct=$DB_PORT:tenant_guard:tg-backend-test:-" \
   "cache=33307:app:app-test-pw:$TOKEN" \
   "no cache=33308:app:app-test-pw:$TOKEN")
 for port in 39307 39308; do
   curl -s "http://127.0.0.1:$port/metrics" | grep -E '^tg_decision_seconds_(sum|count)' > "$WORK/metrics.$port" || true
 done
-docker exec -i tg-test-mysql mysql < "$HERE/seed.sql"
+db < "$HERE/seed.sql"
 
 "${PHP[@]}" -r '
-[$_, $n, $r, $mc, $mu] = $argv;
+[$_, $n, $r, $mc, $mu, $backend] = $argv;
 $r = json_decode($r, true);
-printf("%d iterations, interleaved. Round trip from PHP, microseconds.\n\n", $n);
+printf("%s, %d iterations, interleaved. Round trip from PHP, microseconds.\n\n", $backend, $n);
 printf("%-20s | %-17s | %-17s %-15s | %-17s %-15s\n", "", "direct", "through proxy", "added", "proxy, no cache", "added");
 printf("%-20s | %8s %8s | %8s %8s %7s %7s | %8s %8s %7s %7s\n", "statement", "p50", "p99", "p50", "p99", "p50", "p90", "p50", "p99", "p50", "p90");
 foreach ($r as $q => $v) {
@@ -75,4 +80,4 @@ $mean = function ($f) {
 };
 echo "\nMean decision time inside the proxy (tg_decision_seconds):\n";
 echo "  with cache:    ", $mean($mc), "\n  without cache: ", $mean($mu), "\n";
-' "$N" "$RESULT" "$WORK/metrics.39307" "$WORK/metrics.39308"
+' "$N" "$RESULT" "$WORK/metrics.39307" "$WORK/metrics.39308" "$TG_BACKEND"
