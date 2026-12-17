@@ -43,12 +43,13 @@ C="$WORK/tenant-guard.toml"
 echo "TLS from a standard client (openssl s_client -starttls mysql):"
 openssl s_client -starttls mysql -connect 127.0.0.1:33307 -CAfile "$WORK/secrets/test-ca.pem" \
   -verify_return_error </dev/null 2>/dev/null | grep -E "^(Protocol|Negotiated TLS|Verify return code|    Cipher)" | sed 's/^ */  /' || true
-php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/test.php" \
+TG_BACKEND="$TG_BACKEND" php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/test.php" \
   "$("$TG" -c "$C" token sign --tenant 1 --actor user:7)" \
   "$("$TG" -c "$C" token sign --tenant 2)" \
   "$("$TG" -c "$C" token sign --tenant '*:ro' --actor job:report)" \
   "$("$TG" -c "$C" token sign --tenant '*' --actor test)" \
-  "$WORK/secrets/test-ca.pem" "$WORK/secrets/mysql-ca.pem"
+  "$WORK/secrets/test-ca.pem" "$WORK/secrets/mysql-ca.pem" \
+  "$("$TG" -c "$C" token sign --tenant 3)"
 
 echo
 echo "With command-line clients:"

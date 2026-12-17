@@ -1,9 +1,11 @@
 <?php
-// End-to-end test of tenant-guard with a real MySQL and PHP mysqli.
-// Usage: php test.php <token tenant 1> <token tenant 2> <token *:ro> <token *> <proxy CA> <other CA>
+// End-to-end test of tenant-guard with a real MySQL or MariaDB and PHP mysqli.
+// Usage: [TG_BACKEND=mariadb] php test.php <token tenant 1> <token tenant 2> <token *:ro> <token *>
+//        <proxy CA> <other CA> <token tenant 3>
 // Every connection uses TLS and checks the proxy's certificate against <proxy CA>.
 mysqli_report(MYSQLI_REPORT_OFF);
-[$_, $t1, $t2, $tro, $tall, $ca, $otherCa] = $argv;
+[$_, $t1, $t2, $tro, $tall, $ca, $otherCa, $t3] = $argv;
+$mariadb = getenv('TG_BACKEND') === 'mariadb';
 
 $pass = 0; $fail = 0;
 function check(string $name, bool $ok, string $info = ''): void {
@@ -39,6 +41,11 @@ function rows(mysqli $db, string $sql): ?array {
     return $r->fetch_all(MYSQLI_ASSOC);
 }
 function col(?array $rows, string $c): array { return array_map(fn($r) => $r[$c], $rows ?? []); }
+/** The first column of the first row, or the error text. */
+function one(mysqli $db, string $sql): string {
+    $r = $db->query($sql);
+    return $r instanceof mysqli_result ? (string) $r->fetch_row()[0] : $db->error;
+}
 function bind(mysqli $db, string $token): bool { return $db->query("SET @__tenant = '$token'") === true; }
 
 function logins(): array {
@@ -167,6 +174,42 @@ check('injected INSERT stored tenant 1', col(rows($a, 'SELECT org_id FROM custom
 check('prepared INSERT stored tenant 1', col(rows($a, 'SELECT tenant_id FROM orders WHERE id = 500'), 'tenant_id') == ['1']);
 check("tenant 2's order 200 was not deleted", count(rows($a, 'SELECT id FROM orders WHERE id = 200') ?? []) == 1);
 $a->close();
+
+// Per-tenant sequences (tenant_sequences = ["invoice_seq"]; schema-mariadb.sql
+// creates invoice_seq_1 from 1001 and invoice_seq_2 from 2001, none for tenant 3).
+$s = connect();
+bind($s, $t1);
+if (!$mariadb) {
+    check('NEXTVAL is refused on a MySQL backend', str_contains(one($s, 'SELECT NEXTVAL(invoice_seq)'), 'not MariaDB'), $s->error);
+} else {
+    check("tenant 1's NEXTVAL(invoice_seq) counts invoice_seq_1", one($s, 'SELECT NEXTVAL(invoice_seq)') === '1001', $s->error);
+    check('NEXT VALUE FOR counts on', one($s, 'SELECT NEXT VALUE FOR invoice_seq') === '1002', $s->error);
+    $st = $s->prepare('SELECT NEXTVAL(invoice_seq)');
+    $ok = $st && $st->execute();
+    check('prepared NEXTVAL', $ok && $st->get_result()->fetch_row()[0] == 1003, $st ? $st->error : $s->error);
+    $ins = $s->prepare('INSERT INTO invoices (id, order_id, amount) VALUES (NEXT VALUE FOR invoice_seq, ?, ?)');
+    $oid = 100; $amt = 12.5;
+    $ok = $ins && $ins->bind_param('id', $oid, $amt) && $ins->execute();
+    check('prepared INSERT with NEXT VALUE FOR', $ok, $ins ? $ins->error : $s->error);
+    $row = rows($s, 'SELECT id, tenant_id FROM invoices WHERE id = LASTVAL(invoice_seq)')[0] ?? [];
+    check('...stored the next number and tenant 1', $row == ['id' => '1004', 'tenant_id' => '1'], json_encode($row) . $s->error);
+    check('a tenant may SETVAL its own sequence', one($s, 'SELECT SETVAL(invoice_seq, 1500)') === '1500', $s->error);
+    check('...and counts on from there', one($s, 'SELECT NEXTVAL(invoice_seq)') === '1501', $s->error);
+    check("another tenant's sequence by name is refused", str_contains(one($s, 'SELECT NEXTVAL(invoice_seq_2)'), 'unknown_sequence'), $s->error);
+    check('switch to tenant 2', bind($s, $t2), $s->error);
+    check("tenant 2 counts invoice_seq_2, untouched by tenant 1", one($s, 'SELECT NEXTVAL(invoice_seq)') === '2001', $s->error);
+    check('switch to tenant 3', bind($s, $t3), $s->error);
+    check('tenant 3 has no sequence: the server says so', str_contains(one($s, 'SELECT NEXTVAL(invoice_seq)'), "Unknown SEQUENCE: 'invoice_seq_3'"), $s->error);
+    $p = connect();
+    bind($p, $tro);
+    check('*:ro cannot count a sequence', str_contains(one($p, 'SELECT NEXTVAL(invoice_seq_1)'), 'readonly_platform'), $p->error);
+    $p->close();
+    $a = connect();
+    bind($a, $tall);
+    check('* uses the real names', one($a, 'SELECT NEXTVAL(invoice_seq_2)') === '2002', $a->error);
+    $a->close();
+}
+$s->close();
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail ? 1 : 0);
