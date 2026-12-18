@@ -52,5 +52,14 @@ TG_BACKEND="$TG_BACKEND" php -d extension_dir="$PHP_EXT" -d extension=mysqli -d 
   "$("$TG" -c "$C" token sign --tenant 3)"
 
 echo
+echo "Isolation with generated statements (isolation.php):"
+db < "$HERE/seed.sql"
+iso=0
+php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/isolation.php" \
+  "$("$TG" -c "$C" token sign --tenant 1 --actor fuzz)" "$WORK/secrets/test-ca.pem" "$DB_PORT" || iso=$?
+
+echo
 echo "With command-line clients:"
-"$HERE/cli.sh"
+cli=0
+"$HERE/cli.sh" || cli=$?
+exit $(( iso || cli ))

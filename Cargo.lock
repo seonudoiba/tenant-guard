@@ -1632,6 +1632,7 @@ version = "0.0.1"
 dependencies = [
  "insta",
  "moka",
+ "proptest",
  "sqlparser",
  "tg-policy",
  "thiserror",

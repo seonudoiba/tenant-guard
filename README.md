@@ -373,6 +373,20 @@ and so do per-tenant ones, including `SETVAL`.
 MariaDB-only syntax the parser does not read is refused, not passed:
 `SET STATEMENT … FOR`, `FOR SYSTEM_TIME` and `TABLE t`.
 
+Two generated-input tests look for what hand-written cases miss:
+
+- `cargo test -p tg-sql --test props` writes statements from a grammar (joins,
+  subqueries, CTEs, `UNION`, writes, odd literals and comments) and random text,
+  and checks for every session kind that analysis never panics or overflows the
+  proxy's 2 MiB thread stack, that every rewrite parses again, and that the plan
+  cache agrees with a full analysis. Run more cases with `PROPTEST_CASES=50000`.
+- `tests/e2e/isolation.php`, part of `run.sh`, sends random reads and writes
+  through the proxy as tenant 1 against the real database. Every column a read
+  returns names whose rows it came from, and any other tenant fails the run; a
+  checksum of the other tenants' rows must survive every write. It prints its
+  seed, and `TG_ISO_SEED` repeats a run. `TG_ISO_DIRECT=1` sends the same
+  statements without the proxy, to show the checks catch leaks.
+
 ---
 
 ## Contributing

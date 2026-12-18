@@ -14,6 +14,7 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 insta = "1.49.0"
+proptest = "1.11.0"
 
 [lints]
 workspace = true
