@@ -160,6 +160,8 @@ pub enum Lookup<'a> {
 #[derive(Debug, Clone)]
 pub struct Registry {
     pub id_type: IdType,
+    /// The tenant column of tables without an override.
+    pub default_column: String,
     databases: HashSet<String>,
     /// Exact names: `table` (any guarded schema) or `schema.table`.
     exact: HashMap<String, TableKind>,
@@ -206,6 +208,7 @@ impl Registry {
         }
         let mut reg = Registry {
             id_type: cfg.tenancy.id_type,
+            default_column: cfg.tenancy.default_column.clone(),
             databases: cfg.tenancy.databases.iter().map(|d| norm(d)).collect(),
             exact: HashMap::new(),
             patterns: Vec::new(),
@@ -457,6 +460,30 @@ impl Registry {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The guarded schemas (lowercase, sorted).
+    pub fn databases(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.databases.iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Exact entries as (key, kind): `table` or `schema.table`, lowercase, sorted.
+    pub fn entries(&self) -> Vec<(&str, &TableKind)> {
+        let mut out: Vec<(&str, &TableKind)> = self.exact.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        out.sort_unstable_by_key(|(k, _)| *k);
+        out
+    }
+
+    /// Listed shared and per-tenant sequences: `name` or `schema.name`, lowercase, sorted.
+    pub fn sequence_keys(&self) -> (Vec<&str>, Vec<&str>) {
+        fn sorted(set: &HashSet<String>) -> Vec<&str> {
+            let mut v: Vec<&str> = set.iter().map(String::as_str).collect();
+            v.sort_unstable();
+            v
+        }
+        (sorted(&self.sequences), sorted(&self.tenant_sequences))
     }
 
     /// Whether a name is registered under any kind (exact names only).

@@ -2,6 +2,7 @@
 //! identities, signed tenant tokens and enforcement modes.
 
 pub mod draft;
+pub mod drift;
 pub mod mode;
 pub mod registry;
 pub mod tenant;

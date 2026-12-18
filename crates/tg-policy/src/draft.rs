@@ -43,6 +43,8 @@ pub struct SchemaFacts {
     pub foreign_keys: Vec<ForeignKey>,
     /// MariaDB sequences: (schema, name).
     pub sequences: Vec<(String, String)>,
+    /// Every column: (schema, table, column, data type). Used by `registry check`.
+    pub columns: Vec<(String, String, String, String)>,
 }
 
 /// Framework tables that usually have no tenant column.
@@ -510,6 +512,7 @@ mod tests {
                 ("app".into(), "inv_seq_2".into()),
                 ("app".into(), "lone_seq_1".into()),
             ],
+            columns: vec![],
         }
     }
 

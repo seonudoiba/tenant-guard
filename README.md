@@ -147,6 +147,24 @@ lists the tenants that do not have one yet. String tenant ids may hold only
 letters, digits and `-` to be used in a name. Platform sessions (`*`) use the
 real names, such as `invoice_seq_42`.
 
+Once the registry is in your config, check it against the live schema, and keep
+checking it in CI after every migration:
+
+```sh
+tenant-guard -c tenant-guard.toml registry check          # exit 1 on errors
+tenant-guard -c tenant-guard.toml registry check --strict # exit 1 on warnings too
+```
+
+Errors are mismatches that break isolation: a `global` or `shared` table that has
+the tenant column or a foreign key to a tenant table (so every tenant would see
+every tenant's rows), a tenant table without its tenant column, or a derived or
+root table missing the columns its filter uses. Warnings are risks and stale
+entries: views read without a filter, derived links that no foreign key enforces,
+listed tables or sequences that are gone, and tenants without their per-tenant
+sequence. Notes list tables and sequences that are not in the registry yet; those
+are refused, so they fail closed. Each line starts with a stable code, such as
+`shared_has_tenant_column`, for scripts.
+
 ### 2. Fill in the rest of the config
 
 ```toml
@@ -259,7 +277,7 @@ connect to port 3306 directly and skip the protection.
    that *would* have been rewritten or refused. These are your hidden tenant-leak
    bugs, found without risk.
 2. **Fix what it finds:** fix the app, fix the table list, or allowlist an unusual
-   statement by its fingerprint.
+   statement by its fingerprint. Run `registry check` until it reports no errors.
 3. **Enforce mode:** set `mode = "enforce"` and reload. From now on, queries are
    rewritten or refused.
 4. **Rollback** at any time: point the app back to port 3306. tenant-guard changes

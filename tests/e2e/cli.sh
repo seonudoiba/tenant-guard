@@ -56,6 +56,11 @@ TALL=$("$TG" -c "$C" token sign --tenant '*' --actor cli:test)
 TRO=$("$TG" -c "$C" token sign --tenant '*:ro' --actor cli:test)
 # The registry draft, read from the backend with the config's [backend] login.
 DRAFT=$("$TG" -c "$C" registry draft 2>&1)
+# The registry check, on the test schema and with a shared table given tenant_id.
+CHECK=$("$TG" -c "$C" registry check 2>&1); CHECK_EXIT=$?
+db -e "ALTER TABLE app.sessions ADD COLUMN tenant_id INT"
+DRIFT=$("$TG" -c "$C" registry check 2>&1); DRIFT_EXIT=$?
+db -e "ALTER TABLE app.sessions DROP COLUMN tenant_id"
 # From here on, container paths must reach docker unconverted (Git Bash).
 export MSYS_NO_PATHCONV=1
 
@@ -160,6 +165,10 @@ sequence_checks() {
 
 check "registry draft: the tenants table, from the foreign keys" '^\[tables\.root\]$' "$DRAFT"
 check "registry draft: orders is a tenant table" '^  "orders",$' "$DRAFT"
+check "registry check: no errors on the test schema" '^0 error\(s\)' "$CHECK"
+check "registry check: exits 0 without errors" '^0$' "$CHECK_EXIT"
+check "registry check: a shared table with tenant_id is an error" 'error +shared_has_tenant_column +app\.sessions' "$DRIFT"
+check "registry check: exits 1 on an error" '^1$' "$DRIFT_EXIT"
 if [ "$TG_BACKEND" = mariadb ]; then
   check "registry draft: invoice_seq is per tenant, and tenant 3 has none" \
     '# "invoice_seq",.*2 found \(invoice_seq_1, invoice_seq_2\); missing for tenant\(s\) 3$' "$DRAFT"

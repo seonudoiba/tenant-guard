@@ -1,6 +1,7 @@
 //! tenant-guard: row-level tenant isolation for MySQL and MariaDB.
 
 mod admin;
+mod check;
 mod config;
 mod draft;
 
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use tg_observe::AuditLog;
 use tg_policy::{Tenant, TenantId, registry::IdType, token};
 use tg_proxy::{ProxyConfig, Shared, Users};
@@ -54,6 +55,22 @@ enum Command {
     },
 }
 
+/// How `registry` commands log in to the database server.
+#[derive(Args)]
+struct LoginArgs {
+    /// Server address, e.g. 127.0.0.1:3306.
+    #[arg(long)]
+    host: Option<String>,
+    #[arg(long)]
+    user: Option<String>,
+    /// File holding the password.
+    #[arg(long)]
+    password_file: Option<PathBuf>,
+    /// Environment variable holding the password.
+    #[arg(long)]
+    password_env: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum RegistryCommand {
     /// Read information_schema and write a draft registry for review.
@@ -62,17 +79,8 @@ enum RegistryCommand {
     /// config file. The password comes from --password-file, --password-env, or
     /// the config's backend password.
     Draft {
-        /// Server address, e.g. 127.0.0.1:3306.
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long)]
-        user: Option<String>,
-        /// File holding the password.
-        #[arg(long)]
-        password_file: Option<PathBuf>,
-        /// Environment variable holding the password.
-        #[arg(long)]
-        password_env: Option<String>,
+        #[command(flatten)]
+        login: LoginArgs,
         /// Database to guard (repeat for several). Defaults to [tenancy] databases.
         #[arg(long = "database")]
         databases: Vec<String>,
@@ -85,6 +93,18 @@ enum RegistryCommand {
         /// Overwrite --out if it exists.
         #[arg(long)]
         force: bool,
+    },
+    /// Compare the config's registry with the live schema and report drift.
+    ///
+    /// Errors are mismatches that break isolation, such as a global or shared
+    /// table that has the tenant column; the command then exits with status 1,
+    /// so it can run in CI. Logs in like `registry draft`.
+    Check {
+        #[command(flatten)]
+        login: LoginArgs,
+        /// Fail on warnings too (stale entries, views read without a filter, ...).
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -203,37 +223,51 @@ fn hash_password(unsalted: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn registry(command: RegistryCommand, config: &Path, base: &Path) -> anyhow::Result<()> {
-    let RegistryCommand::Draft { host, user, password_file, password_env, databases, column, out, force } = command;
-    // The config is optional here: the draft is often written before it exists.
-    let cfg = if config.exists() { Some(Config::load(config)?) } else { None };
-    let addr = host
-        .or_else(|| cfg.as_ref().map(|c| c.backend.addr.clone()))
-        .context("give --host or a config file with [backend]")?;
-    let user = user
-        .or_else(|| cfg.as_ref().map(|c| c.backend.user.clone()))
-        .context("give --user or a config file with [backend]")?;
-    let password = if let Some(p) = &password_file {
+/// The login for `registry` commands: the options, else the config's [backend].
+fn login(a: LoginArgs, cfg: Option<&Config>, base: &Path) -> anyhow::Result<draft::Login> {
+    let addr = a.host.or_else(|| cfg.map(|c| c.backend.addr.clone())).context("give --host or a config file with [backend]")?;
+    let user = a.user.or_else(|| cfg.map(|c| c.backend.user.clone())).context("give --user or a config file with [backend]")?;
+    let password = if let Some(p) = &a.password_file {
         draft::read_password_file(p)?
-    } else if let Some(var) = &password_env {
+    } else if let Some(var) = &a.password_env {
         std::env::var(var).with_context(|| format!("environment variable {var}"))?
-    } else if let Some(c) = &cfg {
+    } else if let Some(c) = cfg {
         c.backend_password(base)?
     } else {
         bail!("give --password-file or --password-env");
     };
-    let databases = if databases.is_empty() {
-        cfg.as_ref().map(|c| c.tenancy.databases.clone()).unwrap_or_default()
-    } else {
-        databases
-    };
-    let column = column
-        .or_else(|| cfg.as_ref().map(|c| c.tenancy.default_column.clone()))
-        .unwrap_or_else(|| "tenant_id".to_owned());
     let default_tls = config::BackendTlsConfig::default();
-    let tls_cfg = cfg.as_ref().map_or(&default_tls, |c| &c.backend.tls);
+    let tls_cfg = cfg.map_or(&default_tls, |c| &c.backend.tls);
     let tls = config::backend_tls_from(tls_cfg, &addr, base)?;
-    draft::run(draft::DraftArgs { addr, user, password, databases, column, out, force, tls }).await
+    Ok(draft::Login { addr, user, password, tls })
+}
+
+async fn registry(command: RegistryCommand, config: &Path, base: &Path) -> anyhow::Result<()> {
+    match command {
+        RegistryCommand::Draft { login: l, databases, column, out, force } => {
+            // The config is optional here: the draft is often written before it exists.
+            let cfg = if config.exists() { Some(Config::load(config)?) } else { None };
+            let login = login(l, cfg.as_ref(), base)?;
+            let databases = if databases.is_empty() {
+                cfg.as_ref().map(|c| c.tenancy.databases.clone()).unwrap_or_default()
+            } else {
+                databases
+            };
+            let column = column
+                .or_else(|| cfg.as_ref().map(|c| c.tenancy.default_column.clone()))
+                .unwrap_or_else(|| "tenant_id".to_owned());
+            draft::run(draft::DraftArgs { login, databases, column, out, force }).await
+        }
+        RegistryCommand::Check { login: l, strict } => {
+            let cfg = Config::load(config)?;
+            let reg = cfg.registry()?;
+            let login = login(l, Some(&cfg), base)?;
+            if !check::run(&reg, &login, strict).await? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
