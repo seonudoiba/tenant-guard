@@ -37,6 +37,14 @@ caching_sha2_hash = "@SHA2_RSA@"
 name = "legacy"
 password_hash = "@HASH@"
 
+# Pinned to tenant 2 (user-mapping binding): bound from login, and no token may
+# bind another tenant. Same password as `app`.
+[[frontend.users]]
+name = "shop2"
+caching_sha2_hash = "@SHA2@"
+tenant = 2
+actor = "service:shop2"
+
 [token]
 secret_file = "secrets/token.key"
 platform_secret_file = "secrets/platform.key"

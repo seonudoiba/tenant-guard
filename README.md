@@ -253,6 +253,33 @@ to every audit line of the session:
 $token = TenantToken::sign($tenantId, $secret, ttl: 3600, actor: "user:$userId");
 ```
 
+**Two other ways to bind**, for when a `SET` after connecting does not fit:
+
+- **Connection attribute.** Drivers that let you set connection attributes can
+  send the same token as `tg_tenant` in the handshake, so the session is bound
+  from its first statement:
+
+  ```js
+  // Node.js mysql2
+  mysql.createConnection({ /* ... */ connectAttributes: { tg_tenant: sign(tenantId, secret) } });
+  ```
+
+  In enforce mode a bad or expired token refuses the login. The token's expiry
+  is checked at login only, and a connection reset (`COM_RESET_CONNECTION`,
+  which pools send between uses) returns the session to this tenant.
+- **User mapping.** A login can be pinned to one tenant in the config, for a
+  service that only ever serves one tenant. Its sessions are bound from login,
+  survive a connection reset, and refuse a token for any other tenant
+  (`pinned_login`):
+
+  ```toml
+  [[frontend.users]]
+  name = "shop42"
+  caching_sha2_hash = "$A$005$…"
+  tenant = 42                      # or "*:ro" for a reporting login
+  actor = "service:shop42"         # in the audit log; default: the login name
+  ```
+
 ### Platform admin access
 
 | Need | Token | Effect |

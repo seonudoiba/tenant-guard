@@ -158,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
             let reg = cfg.registry()?;
             cfg.keys(&base)?;
             cfg.users()?;
+            cfg.pinned_users()?;
             cfg.backend_password(&base)?;
             let client_tls = cfg.client_tls(&base)?;
             cfg.backend_tls(&base)?;
@@ -292,6 +293,7 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
         registry,
         keys,
         users: Users::new(users, rsa),
+        pinned: cfg.pinned_users()?,
         max_packet: cfg.limits.max_packet_mb << 20,
         plan_cache_bytes: cfg.limits.plan_cache_mb << 20,
         client_tls: cfg.client_tls(base)?,

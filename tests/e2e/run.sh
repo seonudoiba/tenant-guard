@@ -59,7 +59,25 @@ php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/
   "$("$TG" -c "$C" token sign --tenant 1 --actor fuzz)" "$WORK/secrets/test-ca.pem" "$DB_PORT" || iso=$?
 
 echo
+echo "Binding at login, with Node mysql2 (binding.mjs):"
+db < "$HERE/seed.sql"   # isolation.php changed tenant 1's rows
+bind=0
+if command -v node >/dev/null && command -v npm >/dev/null; then
+  NODE_DIR="$ROOT/target/e2e/node"
+  if [ ! -d "$NODE_DIR/node_modules/mysql2" ]; then
+    mkdir -p "$NODE_DIR"
+    (cd "$NODE_DIR" && { [ -f package.json ] || echo '{"private":true}' > package.json; } \
+      && npm install --silent --no-audit --no-fund mysql2@3 >/dev/null)
+  fi
+  node "$HERE/binding.mjs" "$(winpath "$NODE_DIR")" 33307 "$(winpath "$WORK/secrets/test-ca.pem")" "$(winpath "$WORK/audit.jsonl")" \
+    "$("$TG" -c "$C" token sign --tenant 1 --actor user:7)" "$("$TG" -c "$C" token sign --tenant 2)" \
+    "$("$TG" -c "$C" token sign --tenant '*:ro' --actor job:report)" "$("$TG" -c "$C" token sign --tenant 1 --ttl 0)" || bind=$?
+else
+  echo "  skipped: needs node and npm"
+fi
+
+echo
 echo "With command-line clients:"
 cli=0
 "$HERE/cli.sh" || cli=$?
-exit $(( iso || cli ))
+exit $(( iso || bind || cli ))

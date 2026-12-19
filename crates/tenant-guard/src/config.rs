@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use tg_policy::registry::{RegistryConfig, TablesConfig, TenancyConfig};
-use tg_policy::{Mode, Registry, TokenKeys};
+use tg_policy::{Binding, Mode, Registry, TokenKeys, token};
 use tg_protocol::auth::{SaltedSha2, ServerRsaKey, parse_caching_sha2_hash};
 use tg_protocol::handshake::{ClientTls, Credentials, Sha2Secret};
 use tg_protocol::tls::{BackendTls, BackendTlsMode, BackendTlsOptions, TlsAcceptor, backend_tls, server_config};
@@ -182,6 +182,13 @@ pub struct FrontendUser {
     /// hex of `mysql.user.authentication_string`), or SHA256(SHA256(password)) as
     /// 64 hex digits.
     pub caching_sha2_hash: Option<String>,
+    /// Pins every session of this login to one tenant (user-mapping binding): an
+    /// id, or `"*"` / `"*:ro"` for a platform login. A token for another tenant
+    /// is then refused.
+    pub tenant: Option<toml::Value>,
+    /// Actor written to the audit log for the pinned sessions. Default: the
+    /// login name.
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +320,31 @@ impl Config {
         }
         Ok(m)
     }
+
+    /// Logins pinned to a tenant (`tenant` in `[[frontend.users]]`).
+    pub fn pinned_users(&self) -> anyhow::Result<HashMap<String, Binding>> {
+        let id_type = self.tenancy.id_type;
+        let mut m = HashMap::new();
+        for u in &self.frontend.users {
+            let Some(v) = &u.tenant else {
+                if u.actor.is_some() {
+                    bail!("frontend user `{}`: actor needs tenant", u.name);
+                }
+                continue;
+            };
+            let text = match v {
+                toml::Value::Integer(n) => n.to_string(),
+                toml::Value::String(s) => s.clone(),
+                _ => bail!("frontend user `{}`: tenant must be an id, \"*\" or \"*:ro\"", u.name),
+            };
+            let tenant = token::parse_tenant(&text, id_type).map_err(|_| {
+                anyhow::anyhow!("frontend user `{}`: tenant `{text}` is not a valid {id_type:?} tenant id", u.name)
+            })?;
+            let actor = u.actor.clone().unwrap_or_else(|| u.name.clone());
+            m.insert(u.name.clone(), Binding { tenant, actor: Some(actor), expiry: u64::MAX });
+        }
+        Ok(m)
+    }
 }
 
 /// A `caching_sha2_hash` value: `$A$...` as stored by MySQL, the hex of it
@@ -413,6 +445,8 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    use tg_policy::{Tenant, TenantId};
+
     use super::*;
 
     #[test]
@@ -440,6 +474,35 @@ mod tests {
         assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"$A$005$short\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"abc\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\npassword_hash = \"*12\"").is_err());
+    }
+
+    #[test]
+    fn pinned_users() {
+        let load = |id_type: &str, users: &str| -> anyhow::Result<HashMap<String, Binding>> {
+            let cfg: Config = toml::from_str(&format!(
+                "[backend]\nuser = \"tg\"\n[token]\nsecret_file = \"t\"\n[tenancy]\nid_type = \"{id_type}\"\ndatabases = [\"app\"]\n{users}"
+            ))?;
+            cfg.pinned_users()
+        };
+        let user = |extra: &str| format!("[[frontend.users]]\nname = \"svc\"\npassword_hash = \"*{}\"\n{extra}\n", "0".repeat(40));
+        // Not pinned.
+        assert!(load("int", &user("")).unwrap().is_empty());
+        // An integer id, with the login name as the default actor.
+        let m = load("int", &user("tenant = 42")).unwrap();
+        assert_eq!(m["svc"].tenant, Tenant::One(TenantId::Int(42)));
+        assert_eq!(m["svc"].actor.as_deref(), Some("svc"));
+        // A string written for an int id is read the same way.
+        assert_eq!(load("int", &user("tenant = \"42\"")).unwrap()["svc"].tenant, Tenant::One(TenantId::Int(42)));
+        let m = load("string", &user("tenant = \"acme\"\nactor = \"service:acme\"")).unwrap();
+        assert_eq!(m["svc"].tenant, Tenant::One(TenantId::Str("acme".into())));
+        assert_eq!(m["svc"].actor.as_deref(), Some("service:acme"));
+        // Platform logins.
+        assert_eq!(load("int", &user("tenant = \"*:ro\"")).unwrap()["svc"].tenant, Tenant::AllReadOnly);
+        // Errors.
+        assert!(load("int", &user("tenant = \"acme\"")).is_err(), "not an int id");
+        assert!(load("string", &user("tenant = \"\"")).is_err(), "empty id");
+        assert!(load("int", &user("tenant = 1.5")).is_err());
+        assert!(load("int", &user("actor = \"x\"")).is_err(), "actor without tenant");
     }
 
     #[test]

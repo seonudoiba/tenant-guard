@@ -122,7 +122,25 @@ tenant_checks() {
   check "server's global sql_mode has ANSI_QUOTES: connection refused" "sql_mode has ANSI_QUOTES" \
     "$(echo "SELECT 1;" | app)"
   db -e "SET GLOBAL sql_mode = '$SAVED_MODE'"
+  pinned_checks "$tls" "$d2"
   sequence_checks
+}
+
+# `shop2` is pinned to tenant 2 in the config (user-mapping binding).
+pinned_checks() {
+  local tls="$1" d2="$2"
+  shop2() { cl shop2 app-test-pw $tls; }
+  check "pinned user: bound at login, no SET needed" "^$d2\$" "$(echo "SELECT COUNT(*) FROM orders;" | shop2)"
+  check "pinned user: a token for another tenant is refused" 'pinned_login' \
+    "$(echo "SET @__tenant='$T1'; SELECT COUNT(*) FROM orders;" | shop2)"
+  check "pinned user: a token for its own tenant is accepted" "^$d2\$" \
+    "$(echo "SET @__tenant='$T2'; SELECT COUNT(*) FROM orders;" | shop2)"
+  # Only the mysql client has a reset command (\x, resetconnection).
+  [ "$CLIENT" = mysql ] || return 0
+  check "pinned user: resetconnection keeps the tenant" "^$d2\$" \
+    "$(printf '\\x\nSELECT COUNT(*) FROM orders;\n' | shop2)"
+  check "token user: resetconnection unbinds" 'no tenant is bound' \
+    "$(printf "SET @__tenant='%s';\n\\\\x\nSELECT COUNT(*) FROM orders;\n" "$T1" | app)"
 }
 
 # MariaDB sequences (order_seq is listed in the registry, unlisted_seq is not;
@@ -176,6 +194,7 @@ fi
 
 if running tg-test-mysql; then
   echo "mysql client: $(docker exec tg-test-mysql mysql --version)"
+  CLIENT=mysql
   docker cp "$(winpath "$WORK/secrets/test-ca.pem")" tg-test-mysql:/tmp/tg-ca.pem >/dev/null
   docker cp "$(winpath "$WORK/secrets/rsa-pub.pem")" tg-test-mysql:/tmp/tg-rsa-pub.pem >/dev/null
   cl() { local u=$1 p=$2; shift 2
@@ -202,6 +221,7 @@ fi
 
 if running tg-test-mariadb; then
   echo "mariadb client: $(docker exec tg-test-mariadb mariadb --version)"
+  CLIENT=mariadb
   docker cp "$(winpath "$WORK/secrets/test-ca.pem")" tg-test-mariadb:/tmp/tg-ca.pem >/dev/null
   cl() { local u=$1 p=$2; shift 2
     docker exec -i tg-test-mariadb mariadb -h "$HOST" -P 33337 -N -u"$u" -p"$p" "$@" 2>&1; }

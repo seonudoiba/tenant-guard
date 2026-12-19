@@ -60,6 +60,18 @@ name = "app"
 caching_sha2_hash = "$A$005$replace-me-with-hash-password-output-0000000000000000000000000000"
 # password_hash = "*0000000000000000000000000000000000000000"
 
+# A login pinned to one tenant (user-mapping binding): its sessions are bound from
+# login, a connection reset keeps the tenant, and a token for any other tenant is
+# refused (pinned_login). "*" or "*:ro" pins a platform login.
+# [[frontend.users]]
+# name = "shop42"
+# caching_sha2_hash = "..."
+# tenant = 42
+# actor = "service:shop42"         # written to the audit log; default: the login name
+#
+# Any login may also bind at connect time with a token in the `tg_tenant`
+# connection attribute, instead of SET @__tenant after connecting.
+
 # RSA key for full authentication without TLS (clients fetch the public key, or
 # pin it with e.g. MYSQLI_SERVER_PUBLIC_KEY / serverRSAPublicKeyFile). Without it, a
 # key is generated at each start when some user has a salted hash.

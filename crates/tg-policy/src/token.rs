@@ -75,7 +75,8 @@ fn tenant_text(t: &Tenant) -> String {
     t.to_string()
 }
 
-fn parse_tenant(text: &str, id_type: IdType) -> Result<Tenant, TokenError> {
+/// Reads a tenant as written in a token or the config: an id, `*` or `*:ro`.
+pub fn parse_tenant(text: &str, id_type: IdType) -> Result<Tenant, TokenError> {
     match text {
         "*" => Ok(Tenant::All),
         "*:ro" => Ok(Tenant::AllReadOnly),

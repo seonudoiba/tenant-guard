@@ -51,6 +51,13 @@ struct Session<'a> {
     client: Io,
     backend: Io,
     binding: Option<Binding>,
+    /// The binding made at login (a pinned user or the `tg_tenant` connection
+    /// attribute), restored by COM_RESET_CONNECTION.
+    login_binding: Option<Binding>,
+    /// The login is pinned to this tenant: no token may bind another.
+    pinned: Option<Tenant>,
+    /// The login name, for messages.
+    user: String,
     status: u16,
     current_db: Option<String>,
     stmts: HashMap<u32, Stmt>,
@@ -137,8 +144,7 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
         client.write_flush(accepted.next_seq, &err_packet(1105, "HY000", &msg)).await?;
         return Err(e);
     }
-    finish_accept(&mut client, accepted.next_seq).await?;
-
+    let pinned = cfg.pinned.get(&accepted.handshake.username).cloned();
     let mut s = Session {
         shared,
         conn_id,
@@ -146,7 +152,10 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
         caps: accepted.capabilities & info.capabilities,
         client,
         backend,
-        binding: None,
+        binding: pinned.clone(),
+        login_binding: pinned.clone(),
+        pinned: pinned.map(|b| b.tenant),
+        user: accepted.handshake.username.clone(),
         status: info.status,
         current_db: database,
         stmts: HashMap::new(),
@@ -154,8 +163,19 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
         last_cache: std::cell::Cell::new(CacheResult::Disabled),
         mariadb: info.server_version.to_ascii_lowercase().contains("mariadb"),
     };
+    let attr = accepted.handshake.attrs.iter().find(|(k, _)| k == TENANT_ATTR).map(|(_, v)| v.clone());
+    if let Err(r) = s.bind_at_login(attr.as_deref()) {
+        let (code, state) = r.reason.mysql_error();
+        s.client.write_flush(accepted.next_seq, &err_packet(code, state, &r.to_string())).await?;
+        let _ = s.backend.write_flush(0, &[com::QUIT]).await;
+        return Ok(());
+    }
+    finish_accept(&mut s.client, accepted.next_seq).await?;
     s.command_loop().await
 }
+
+/// The connection attribute that carries a token (connection-attribute binding).
+const TENANT_ATTR: &str = "tg_tenant";
 
 /// Fails if the backend session's sql_mode changes how SQL is read.
 async fn check_sql_mode(backend: &mut Io, caps: u32) -> R<()> {
@@ -207,7 +227,9 @@ impl Session<'_> {
                 com::INIT_DB => self.on_init_db(p).await?,
                 com::RESET_CONNECTION => {
                     self.forward_simple(&p.payload).await?;
-                    self.binding = None;
+                    // Back to the login's own binding (a pinned user, or the
+                    // connection attribute), as pools reset between uses.
+                    self.binding = self.login_binding.clone();
                     self.stmts.clear();
                     // The reset restores the server's global sql_mode, which may
                     // have changed since the session began.
@@ -348,16 +370,53 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// `SET @__tenant = '...'`: verify and bind. Never forwarded.
-    async fn on_bind(&mut self, token_text: &str, started: Instant) -> R<()> {
+    /// Verifies a token and checks that this session may switch to its tenant.
+    fn verify_token(&self, token_text: &str) -> Result<Binding, Refusal> {
         let cfg = &self.shared.cfg;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let result = token::verify(&cfg.keys, token_text, cfg.registry.id_type, now)
+        token::verify(&cfg.keys, token_text, cfg.registry.id_type, now)
             .map_err(|e| match e {
                 TokenError::Expired => Refusal::new(Reason::BadBind, "expired_token"),
                 other => Refusal::new(Reason::BadBind, format!("bad_token: {other}")),
             })
-            .and_then(|b| self.check_switch(&b).map(|_| b));
+            .and_then(|b| self.check_switch(&b).map(|_| b))
+    }
+
+    /// Binds at login: a pinned user is already bound; a token in the
+    /// `tg_tenant` connection attribute binds (or, for a pinned user, must name
+    /// the same tenant). In enforce mode a bad token refuses the login; in observe
+    /// mode it is recorded and the session starts as it would without it.
+    fn bind_at_login(&mut self, token_text: Option<&str>) -> Result<(), Refusal> {
+        let started = Instant::now();
+        let Some(text) = token_text else {
+            if self.binding.is_some() {
+                self.audit("bind", StatementKind::Set, "connect", &[], None, Some("pinned_user"), None, None, started);
+            }
+            return Ok(());
+        };
+        match self.verify_token(text) {
+            Ok(b) => {
+                self.binding = Some(b.clone());
+                self.login_binding = Some(b);
+                self.audit("bind", StatementKind::Set, "connect", &[], None, Some("connection_attribute"), None, None, started);
+                Ok(())
+            }
+            Err(r) => {
+                Counters::inc(&self.shared.counters.bind_failures);
+                if self.mode().enforces() {
+                    self.audit("bind_failed", StatementKind::Set, "connect", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    Err(r)
+                } else {
+                    self.audit("would_refuse", StatementKind::Set, "connect", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// `SET @__tenant = '...'`: verify and bind. Never forwarded.
+    async fn on_bind(&mut self, token_text: &str, started: Instant) -> R<()> {
+        let result = self.verify_token(token_text);
         match result {
             Ok(b) => {
                 // A `*` session's SQL passes unchecked, sql_mode included. Before
@@ -400,6 +459,12 @@ impl Session<'_> {
     }
 
     fn check_switch(&self, new: &Binding) -> Result<(), Refusal> {
+        if let Some(p) = self.pinned.as_ref().filter(|p| **p != new.tenant) {
+            return Err(Refusal::new(
+                Reason::BadBind,
+                format!("pinned_login: `{}` may only act for tenant {p}, not {}", self.user, new.tenant),
+            ));
+        }
         if let Some(old) = &self.binding {
             if old.tenant != new.tenant && self.status & status::IN_TRANS != 0 {
                 return Err(Refusal::new(Reason::BadBind, "switch_in_transaction"));

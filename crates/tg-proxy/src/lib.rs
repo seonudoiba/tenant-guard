@@ -33,6 +33,8 @@ pub struct ProxyConfig {
     pub registry: Registry,
     pub keys: TokenKeys,
     pub users: Users,
+    /// Logins pinned to a tenant (user-mapping binding), by login name.
+    pub pinned: HashMap<String, tg_policy::Binding>,
     pub max_packet: usize,
     /// Plan cache size in bytes; 0 disables the cache.
     pub plan_cache_bytes: u64,

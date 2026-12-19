@@ -119,7 +119,14 @@ the same session state.
 |---|---|---|
 | **Signed token** (default) | `SET @__tenant = 'v1.<tenant>.<actor>.<expiry>.<nonce>.<hmac>'`, intercepted and never sent to the database | Any driver; per-request binding in PHP, Python, Ruby |
 | **Connection attribute** | Same token in the handshake's connection attributes (`CLIENT_CONNECT_ATTRS`, key `tg_tenant`) | Drivers that let you set attributes; no extra round-trip |
-| **User mapping** | Each proxy login user is mapped to one tenant in the config | Few tenants, or separate services per tenant |
+| **User mapping** | Each proxy login user is mapped to one tenant in the config (`tenant` in `[[frontend.users]]`) | Few tenants, or separate services per tenant |
+
+Bindings made at login (connection attribute, user mapping) are checked before the
+login's OK: in enforce mode a bad token refuses the login, in observe mode it is
+audited and the session starts as it would without it. `COM_RESET_CONNECTION`
+returns the session to its login binding rather than to unbound. A pinned login
+refuses any token for another tenant (`pinned_login`); a token for its own tenant
+is accepted, and sets the actor.
 
 The token format is specified in `docs/spec/token-v1.md`, with test vectors in
 `spec/token-v1-vectors.json`. The HMAC is SHA-256 and is compared in constant time.
@@ -158,7 +165,7 @@ expected actors (`[policy] platform_actors = ["job:*", "migrate"]`).
 | Returning to the pool | On client disconnect: `COM_RESET_CONNECTION`, then back to the pool. If the reset fails, the connection is closed. |
 | Switching tenants | Allowed with a new valid token **only outside a transaction**. Application connection pools (Java, Node, Go) reuse a connection for several tenants, so a switch must be possible. A switch inside a transaction is refused. |
 | Prepared statements after a switch | Rewritten statements carry the old tenant as a literal. On a switch, the proxy marks every mapped statement as stale and prepares it again on the backend when it is next executed. The client keeps its statement ids. |
-| `COM_RESET_CONNECTION` / `COM_CHANGE_USER` from the client | Clears the tenant and the statement map. |
+| `COM_RESET_CONNECTION` from the client | Clears the statement map and returns to the login binding (unbound, or the tenant from the connection attribute or user mapping). `COM_CHANGE_USER` is not supported. |
 | Token expiry | `expiry_mode = "at_bind"` (default) or `"per_statement"`. |
 | No tenant bound yet | Only binding, `COM_PING`, `COM_QUIT` and the driver init queries on the allowlist (`SET NAMES`, `SET autocommit`, `SELECT @@…`, `SHOW VARIABLES LIKE …` and similar, per driver) are accepted. |
 | Statements in a tenant session | Queries and writes (rewritten), session `SET`, transactions, `USE` of a guarded schema, `SHOW VARIABLES` / `STATUS` / `COLLATION` / `CHARSET`, `SHOW [FULL] TABLES [FROM db] [LIKE …]` for a guarded schema (the table list is the same for every tenant; `WHERE` is refused because it could hold a subquery), and on MariaDB the listed sequences (`NEXTVAL`, `LASTVAL`, `NEXT` / `PREVIOUS VALUE FOR`, not `SETVAL`). Everything else, including DDL, `SHOW COLUMNS` and `SHOW CREATE`, is refused. |
