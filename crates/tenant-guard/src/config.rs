@@ -1,12 +1,12 @@
 //! `tenant-guard.toml`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use tg_policy::registry::{RegistryConfig, TablesConfig, TenancyConfig};
-use tg_policy::{Binding, Mode, Registry, TokenKeys, token};
+use tg_policy::{Binding, Mode, Modes, Registry, TokenKeys, token};
 use tg_protocol::auth::{SaltedSha2, ServerRsaKey, parse_caching_sha2_hash};
 use tg_protocol::handshake::{ClientTls, Credentials, Sha2Secret};
 use tg_protocol::tls::{BackendTls, BackendTlsMode, BackendTlsOptions, TlsAcceptor, backend_tls, server_config};
@@ -202,8 +202,12 @@ pub struct Token {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// The mode of every database not listed in `databases`.
     #[serde(default)]
     pub mode: Mode,
+    /// A mode for one guarded database, overriding `mode` for it.
+    #[serde(default)]
+    pub databases: BTreeMap<String, Mode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,6 +264,24 @@ impl Config {
     pub fn registry(&self) -> anyhow::Result<Registry> {
         let rc = RegistryConfig { tenancy: self.tenancy.clone(), tables: self.tables.clone() };
         Ok(Registry::from_config(&rc)?)
+    }
+
+    /// The modes, checked against the registry: an override must name a
+    /// guarded database, once.
+    pub fn modes(&self, registry: &Registry) -> anyhow::Result<Modes> {
+        let mut seen = std::collections::HashSet::new();
+        for db in self.policy.databases.keys() {
+            if !registry.guards_schema(db) {
+                bail!(
+                    "[policy.databases] names `{db}`, which is not a guarded database (guarded: {})",
+                    registry.databases().join(", ")
+                );
+            }
+            if !seen.insert(db.trim().to_ascii_lowercase()) {
+                bail!("[policy.databases] names `{db}` twice");
+            }
+        }
+        Ok(Modes::new(self.policy.mode, self.policy.databases.iter().map(|(db, m)| (db.as_str(), *m))))
     }
 
     pub fn keys(&self, base: &Path) -> anyhow::Result<TokenKeys> {
@@ -474,6 +496,28 @@ mod tests {
         assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"$A$005$short\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"abc\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\npassword_hash = \"*12\"").is_err());
+    }
+
+    #[test]
+    fn per_database_modes() {
+        let load = |policy: &str| -> anyhow::Result<Modes> {
+            let cfg: Config = toml::from_str(&format!(
+                "[backend]\nuser = \"tg\"\n[token]\nsecret_file = \"t\"\n[tenancy]\ndefault_column = \"tenant_id\"\ndatabases = [\"shop\", \"crm\"]\n{policy}"
+            ))?;
+            cfg.modes(&cfg.registry()?)
+        };
+        // No [policy]: observe everywhere.
+        assert_eq!(load("").unwrap(), Modes::uniform(Mode::Observe));
+        let m = load("[policy]\nmode = \"enforce\"\n[policy.databases]\ncrm = \"observe\"\nShop = \"strict\"").unwrap();
+        assert_eq!(m.for_db(Some("crm")), Mode::Observe);
+        assert_eq!(m.for_db(Some("shop")), Mode::Strict);
+        assert_eq!(m.for_db(None), Mode::Enforce);
+        assert_eq!(m.describe(), "enforce (crm: observe, shop: strict)");
+        // Only guarded databases, each once; modes by name.
+        let e = load("[policy.databases]\nshpo = \"enforce\"").unwrap_err().to_string();
+        assert!(e.contains("`shpo`") && e.contains("crm, shop"), "{e}");
+        assert!(load("[policy.databases]\nshop = \"enforce\"\nSHOP = \"observe\"").is_err());
+        assert!(load("[policy.databases]\nshop = \"on\"").is_err());
     }
 
     #[test]

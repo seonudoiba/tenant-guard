@@ -171,8 +171,8 @@ async fn main() -> anyhow::Result<()> {
                 None => "off",
             };
             println!(
-                "configuration OK (mode: {:?}, id type: {:?}, client TLS: {tls}, backend TLS: {:?})",
-                cfg.policy.mode, reg.id_type, cfg.backend.tls.mode
+                "configuration OK (mode: {}, id type: {:?}, client TLS: {tls}, backend TLS: {:?})",
+                cfg.modes(&reg)?.describe(), reg.id_type, cfg.backend.tls.mode
             );
             Ok(())
         }
@@ -335,7 +335,7 @@ async fn run(cfg: Config, path: &Path, base: &Path) -> anyhow::Result<()> {
         listen = tcp_addr.as_deref().unwrap_or("-"),
         socket = socket_path.as_deref().unwrap_or("-"),
         admin = %cfg.listen.admin_addr,
-        mode = ?cfg.policy.mode,
+        mode = %cfg.modes(&cfg.registry()?)?.describe(),
         "tenant-guard started"
     );
 

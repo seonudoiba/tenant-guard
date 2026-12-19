@@ -219,7 +219,7 @@ sudo systemctl start tenant-guard
 
 **Changing the config later** does not need a restart. Edit the file, then
 reload, with `tenant-guard reload`, SIGHUP (`kill -HUP <pid>`), or
-`POST /reload` on the admin endpoint. The table registry, the mode, token keys
+`POST /reload` on the admin endpoint. The table registry, the modes, token keys
 (rotate with `previous_secret_file`), frontend users and the client TLS
 certificate are replaced; every open connection follows the new config from its
 next statement, and prepared statements are prepared again under it. A config
@@ -320,7 +320,8 @@ connect to port 3306 directly and skip the protection.
 2. **Fix what it finds:** fix the app, fix the table list, or allowlist an unusual
    statement by its fingerprint. Run `registry check` until it reports no errors.
 3. **Enforce mode:** set `mode = "enforce"` and reload. From now on, queries are
-   rewritten or refused.
+   rewritten or refused. With several applications, enforce one database at a time
+   under `[policy.databases]` (see [Modes](#modes)).
 4. **Rollback** at any time: point the app back to port 3306. tenant-guard changes
    no data or schema, so there is nothing to undo.
 
@@ -333,6 +334,25 @@ connect to port 3306 directly and skip the protection.
 | `observe` | Parse and decide, log what would change, forward the original statement |
 | `enforce` | Rewrite and refuse |
 | `strict` | Enforce, and also refuse statements that already filter on a different tenant |
+
+**One mode per database.** When one proxy serves several applications, each in its
+own database, roll them out one at a time: `mode` is the default, and
+`[policy.databases]` overrides it for a guarded database.
+
+```toml
+[policy]
+mode = "enforce"
+
+[policy.databases]
+crm = "observe"        # still in its observe weeks
+```
+
+A statement runs under the mode of the session's current database, or a stricter
+one if it names another database: from `crm`, `SELECT … FROM shop.orders` is
+enforced. Naming a laxer database never lowers the mode, and `information_schema`
+and the other server schemas do not count. `USE` moves the session to the new
+database's mode, and a prepared statement is prepared again when that changes its
+mode. Each audit line records the mode the statement ran under.
 
 ---
 

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use tg_observe::{AuditLog, Counters};
-use tg_policy::{Mode, Registry, TokenKeys};
+use tg_policy::{Modes, Registry, TokenKeys};
 use tg_protocol::PacketStream;
 use tg_protocol::auth::{CACHING_SHA2, NATIVE, ServerRsaKey};
 use tg_protocol::handshake::{ClientTls, Credentials, ServerHandshake, UserStore};
@@ -38,7 +38,8 @@ pub struct ProxyConfig {
 
 /// Settings a config reload replaces.
 pub struct Policy {
-    pub mode: Mode,
+    /// The mode of each database (a default and overrides).
+    pub modes: Modes,
     pub registry: Registry,
     pub keys: TokenKeys,
     pub users: Users,

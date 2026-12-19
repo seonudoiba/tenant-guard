@@ -76,6 +76,10 @@ if command -v node >/dev/null && command -v npm >/dev/null; then
   echo "Config reload (reload.mjs):"
   node "$HERE/reload.mjs" "$(winpath "$NODE_DIR")" 33307 39307 "$(winpath "$WORK/secrets/test-ca.pem")" \
     "$(winpath "$C")" "$(winpath "$TG")" || bind=$?
+  echo
+  echo "Per-database modes (modes.mjs):"
+  node "$HERE/modes.mjs" "$(winpath "$NODE_DIR")" 33307 39307 "$(winpath "$WORK/secrets/test-ca.pem")" \
+    "$(winpath "$C")" "$(winpath "$TG")" "$(winpath "$WORK/audit.jsonl")" || bind=$?
 else
   echo "  skipped: needs node and npm"
 fi

@@ -21,3 +21,10 @@ INSERT INTO countries VALUES ('NG','Nigeria'),('GH','Ghana'),('KE','Kenya');
 INSERT INTO platform_users VALUES (1,'root@platform');
 CREATE USER IF NOT EXISTS 'tenant_guard'@'%' IDENTIFIED BY 'tg-backend-test';
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.* TO 'tenant_guard'@'%';
+-- A second application's database, for per-database modes (modes.mjs adds it
+-- to the config for its own run).
+DROP DATABASE IF EXISTS app2;
+CREATE DATABASE app2;
+CREATE TABLE app2.notes (id INT PRIMARY KEY, tenant_id INT NOT NULL, body VARCHAR(50), KEY(tenant_id));
+INSERT INTO app2.notes VALUES (1,1,'a'),(2,1,'b'),(3,2,'c');
+GRANT SELECT, INSERT, UPDATE, DELETE ON app2.* TO 'tenant_guard'@'%';

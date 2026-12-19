@@ -1,7 +1,7 @@
 //! Config reload: SIGHUP, `POST /reload` on the admin endpoint, or
 //! `tenant-guard reload`.
 //!
-//! The registry, the mode, token keys, frontend users (and their pinned
+//! The registry, the modes, token keys, frontend users (and their pinned
 //! tenants) and the client TLS certificate are replaced. Settings that cannot
 //! change in a running process (listen addresses, the backend, audit, limits)
 //! keep their startup values, with a warning. A config that does not load is
@@ -26,9 +26,10 @@ pub fn policy(cfg: &Config, base: &Path, previous: Option<Arc<ServerRsaKey>>) ->
         (None, Some(old)) => Some(old),
         _ => cfg.rsa_key(base, &users)?.map(Arc::new),
     };
+    let registry = cfg.registry()?;
     Ok(Policy {
-        mode: cfg.policy.mode,
-        registry: cfg.registry()?,
+        modes: cfg.modes(&registry)?,
+        registry,
         keys: cfg.keys(base)?,
         pinned: cfg.pinned_users()?,
         users: Users::new(users, rsa),
@@ -106,8 +107,8 @@ impl Reloader {
             .map(|((name, _), _)| name)
             .collect();
         let summary = format!(
-            "mode {:?}, {} tables, {} users ({} pinned), client TLS {}",
-            new.mode,
+            "mode {}, {} tables, {} users ({} pinned), client TLS {}",
+            new.modes.describe(),
             new.registry.entries().len(),
             new.users.len(),
             new.pinned.len(),

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tg_observe::{AuditEvent, Counters, now_ms};
-use tg_policy::{Binding, Mode, Tenant, TenantId, TokenError, token};
+use tg_policy::{Binding, Mode, Tenant, TenantId, TokenError, mode::schema_of, token};
 use tg_protocol::consts::{UTF8MB4_GENERAL_CI, cap, com, status};
 use tg_protocol::handshake::{BackendLogin, accept_client, connect_backend, finish_accept};
 use tg_protocol::response::{FirstPacket, classify_first, err_packet, ok_packet, status_of, uses_eof};
@@ -46,6 +46,11 @@ struct Stmt {
     /// Config generation it was rewritten under; after a reload it is
     /// prepared again under the new registry.
     generation: u64,
+    /// The current database's mode when it was prepared; after a `USE` into a
+    /// database with another mode it is prepared again under that one.
+    db_mode: Mode,
+    /// The mode it was planned under (for the checks made at execute).
+    mode: Mode,
 }
 
 struct Session<'a> {
@@ -103,7 +108,7 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
 
     let database = accepted.handshake.database.clone().or_else(|| cfg.default_database.clone());
     if let Some(db) = &database {
-        if policy.mode.enforces() && !policy.registry.guards_schema(db) {
+        if policy.modes.for_db(Some(db)).enforces() && !policy.registry.guards_schema(db) {
             let msg = format!("tenant-guard: foreign_schema database `{db}` is not guarded");
             client.write_flush(accepted.next_seq, &err_packet(1044, "42000", &msg)).await?;
             return Ok(());
@@ -198,8 +203,9 @@ async fn check_sql_mode(backend: &mut Io, caps: u32) -> R<()> {
 }
 
 impl Session<'_> {
+    /// The current database's mode: for binds, and the floor for statements.
     fn mode(&self) -> Mode {
-        self.live.policy.mode
+        self.live.policy.modes.for_db(self.current_db.as_deref())
     }
 
     async fn command_loop(&mut self) -> R<()> {
@@ -265,17 +271,28 @@ impl Session<'_> {
 
     // ------------------------------------------------------------ decisions
 
-    fn analyze(&self, sql: &str) -> Analysis {
+    /// Analyzes a statement and picks the mode it runs under: the strictest of
+    /// the current database's and those of the databases it names.
+    fn analyze(&self, sql: &str) -> (Analysis, Mode) {
         let live = &self.live;
         let unbound = Tenant::One(UNBOUND);
         let tenant = self.binding.as_ref().map(|b| &b.tenant).unwrap_or(&unbound);
-        let ctx = Context {
+        let floor = self.mode();
+        let mut ctx = Context {
             registry: &live.policy.registry,
             tenant,
-            strict: live.policy.mode == Mode::Strict,
+            strict: floor == Mode::Strict,
             mariadb: self.mariadb,
         };
-        let (mut a, how) = live.plan_cache.analyze(sql, &ctx);
+        let (mut a, mut how) = live.plan_cache.analyze(sql, &ctx);
+        let target = if a.kind == StatementKind::Use { use_target(sql) } else { None };
+        let named = a.tables.iter().filter_map(|t| schema_of(t)).chain(target.as_deref());
+        let mode = live.policy.modes.for_statement(self.current_db.as_deref(), named);
+        if mode == Mode::Strict && !ctx.strict {
+            // It names a strict database: decide again with the strict checks.
+            ctx.strict = true;
+            (a, how) = live.plan_cache.analyze(sql, &ctx);
+        }
         self.last_cache.set(how);
         if self.binding.is_none() && !matches!(a.outcome, Outcome::Bind { .. } | Outcome::Refuse(_)) {
             // Before a tenant is bound, only statements that touch no table run.
@@ -283,12 +300,12 @@ impl Session<'_> {
                 a.outcome = Outcome::Refuse(Refusal::new(Reason::BadBind, "no tenant is bound to this session"));
             }
         }
-        a
+        (a, mode)
     }
 
     /// Applies the mode to an analysis and writes the audit line.
-    fn plan(&self, sql: &str, a: &Analysis, command: &str, started: Instant) -> (Plan, Vec<usize>) {
-        let enforce = self.mode().enforces();
+    fn plan(&self, sql: &str, a: &Analysis, mode: Mode, command: &str, started: Instant) -> (Plan, Vec<usize>) {
+        let enforce = mode.enforces();
         let counters = &self.shared.counters;
         let (plan, decision, reason, detail, rewritten, checks) = match &a.outcome {
             Outcome::Pass => (Plan::Forward(sql.to_owned()), "pass", None, None, None, vec![]),
@@ -329,7 +346,7 @@ impl Session<'_> {
             Counters::inc(&counters.platform_statements);
         }
         if decision != "pass" || platform || self.shared.audit.logs_passes() {
-            self.audit(decision, a.kind, command, &a.tables, reason, detail, Some(sql), rewritten, started);
+            self.audit(mode, decision, a.kind, command, &a.tables, reason, detail, Some(sql), rewritten, started);
         }
         let label = match self.last_cache.get() {
             CacheResult::Hit => 0,
@@ -346,6 +363,7 @@ impl Session<'_> {
     #[allow(clippy::too_many_arguments)]
     fn audit(
         &self,
+        mode: Mode,
         decision: &str,
         kind: StatementKind,
         command: &str,
@@ -356,11 +374,7 @@ impl Session<'_> {
         rewritten: Option<&str>,
         started: Instant,
     ) {
-        let mode = match self.mode() {
-            Mode::Observe => "observe",
-            Mode::Enforce => "enforce",
-            Mode::Strict => "strict",
-        };
+        let mode = mode.as_str();
         self.shared.audit.write(&AuditEvent {
             v: 1,
             ts_ms: now_ms(),
@@ -407,7 +421,7 @@ impl Session<'_> {
         let started = Instant::now();
         let Some(text) = token_text else {
             if self.binding.is_some() {
-                self.audit("bind", StatementKind::Set, "connect", &[], None, Some("pinned_user"), None, None, started);
+                self.audit(self.mode(), "bind", StatementKind::Set, "connect", &[], None, Some("pinned_user"), None, None, started);
             }
             return Ok(());
         };
@@ -415,16 +429,16 @@ impl Session<'_> {
             Ok(b) => {
                 self.binding = Some(b.clone());
                 self.login_binding = Some(b);
-                self.audit("bind", StatementKind::Set, "connect", &[], None, Some("connection_attribute"), None, None, started);
+                self.audit(self.mode(), "bind", StatementKind::Set, "connect", &[], None, Some("connection_attribute"), None, None, started);
                 Ok(())
             }
             Err(r) => {
                 Counters::inc(&self.shared.counters.bind_failures);
                 if self.mode().enforces() {
-                    self.audit("bind_failed", StatementKind::Set, "connect", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    self.audit(self.mode(), "bind_failed", StatementKind::Set, "connect", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
                     Err(r)
                 } else {
-                    self.audit("would_refuse", StatementKind::Set, "connect", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    self.audit(self.mode(), "would_refuse", StatementKind::Set, "connect", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
                     Ok(())
                 }
             }
@@ -457,17 +471,17 @@ impl Session<'_> {
                         }
                     }
                 }
-                self.audit("bind", StatementKind::Set, "query", &[], None, None, None, None, started);
+                self.audit(self.mode(), "bind", StatementKind::Set, "query", &[], None, None, None, None, started);
                 self.client.write_flush(1, &ok_packet(0, 0, self.status, 0)).await?;
             }
             Err(r) => {
                 Counters::inc(&self.shared.counters.bind_failures);
                 if self.mode().enforces() {
-                    self.audit("bind_failed", StatementKind::Set, "query", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    self.audit(self.mode(), "bind_failed", StatementKind::Set, "query", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
                     self.reply_err(1, r.reason, &r.detail).await?;
                 } else {
                     // Observe mode: keep the application working, record the failure.
-                    self.audit("would_refuse", StatementKind::Set, "query", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
+                    self.audit(self.mode(), "would_refuse", StatementKind::Set, "query", &[], Some(r.reason.code()), Some(&r.detail), None, None, started);
                     self.client.write_flush(1, &ok_packet(0, 0, self.status, 0)).await?;
                 }
             }
@@ -502,11 +516,11 @@ impl Session<'_> {
     async fn on_query(&mut self, p: Packet) -> R<()> {
         let started = Instant::now();
         let sql = String::from_utf8_lossy(&p.payload[1..]).into_owned();
-        let a = self.analyze(&sql);
+        let (a, mode) = self.analyze(&sql);
         if let Outcome::Bind { token } = &a.outcome {
             return self.on_bind(token, started).await;
         }
-        let (plan, _) = self.plan(&sql, &a, "query", started);
+        let (plan, _) = self.plan(&sql, &a, mode, "query", started);
         match plan {
             Plan::Reply(pkt) => {
                 self.client.write_flush(1, &pkt).await?;
@@ -528,7 +542,8 @@ impl Session<'_> {
     async fn on_init_db(&mut self, p: Packet) -> R<()> {
         let db = String::from_utf8_lossy(&p.payload[1..]).into_owned();
         let tenant_session = self.binding.as_ref().is_none_or(|b| !b.tenant.is_platform());
-        if tenant_session && !self.live.policy.registry.guards_schema(&db) && self.mode().enforces() {
+        let mode = self.live.policy.modes.for_statement(self.current_db.as_deref(), [db.as_str()]);
+        if tenant_session && !self.live.policy.registry.guards_schema(&db) && mode.enforces() {
             return self.reply_err(1, Reason::ForeignSchema, &format!("database `{db}` is not guarded")).await;
         }
         if self.forward_simple(&p.payload).await? {
@@ -540,11 +555,11 @@ impl Session<'_> {
     async fn on_prepare(&mut self, p: Packet) -> R<()> {
         let started = Instant::now();
         let sql = String::from_utf8_lossy(&p.payload[1..]).into_owned();
-        let a = self.analyze(&sql);
+        let (a, mode) = self.analyze(&sql);
         if matches!(a.outcome, Outcome::Bind { .. }) {
             return self.reply_err(1, Reason::BadBind, "bind the tenant with a plain query, not a prepared statement").await;
         }
-        let (plan, checks) = self.plan(&sql, &a, "prepare", started);
+        let (plan, checks) = self.plan(&sql, &a, mode, "prepare", started);
         let text = match plan {
             Plan::Reply(pkt) => {
                 self.client.write_flush(1, &pkt).await?;
@@ -570,6 +585,8 @@ impl Session<'_> {
                         needs_types: false,
                         tenant: self.binding.as_ref().map(|b| b.tenant.clone()),
                         generation: self.live.generation,
+                        db_mode: self.mode(),
+                        mode,
                     },
                 );
             }
@@ -624,13 +641,14 @@ impl Session<'_> {
             return Ok(());
         };
 
-        // Prepared for another tenant (or before binding), or under an older
-        // config: prepare again.
+        // Prepared for another tenant (or before binding), under an older
+        // config, or in a database with another mode: prepare again.
         let current = self.binding.as_ref().map(|b| b.tenant.clone());
-        if st.tenant != current || st.generation != self.live.generation {
+        let db_mode = self.mode();
+        if st.tenant != current || st.generation != self.live.generation || st.db_mode != db_mode {
             let sql = st.sql.clone();
-            let a = self.analyze(&sql);
-            let (plan, checks) = self.plan(&sql, &a, "reprepare", started);
+            let (a, mode) = self.analyze(&sql);
+            let (plan, checks) = self.plan(&sql, &a, mode, "reprepare", started);
             let text = match plan {
                 Plan::Reply(pkt) => {
                     self.client.write_flush(1, &pkt).await?;
@@ -653,6 +671,8 @@ impl Session<'_> {
             st.param_checks = checks;
             st.tenant = current;
             st.generation = self.live.generation;
+            st.db_mode = db_mode;
+            st.mode = mode;
             st.needs_types = true;
         }
 
@@ -671,12 +691,13 @@ impl Session<'_> {
             };
             if let Some(detail) = bad {
                 let tables = Vec::new();
-                if self.mode().enforces() {
-                    self.audit("refuse", StatementKind::Other, "execute", &tables, Some("tenant_mismatch"), Some(&detail), Some(&self.stmts[&client_id].sql), None, started);
+                let mode = st.mode;
+                if mode.enforces() {
+                    self.audit(mode, "refuse", StatementKind::Other, "execute", &tables, Some("tenant_mismatch"), Some(&detail), Some(&self.stmts[&client_id].sql), None, started);
                     Counters::inc(&self.shared.counters.statements_refuse);
                     return self.reply_err(1, Reason::TenantMismatch, &detail).await;
                 }
-                self.audit("would_refuse", StatementKind::Other, "execute", &tables, Some("tenant_mismatch"), Some(&detail), Some(&self.stmts[&client_id].sql), None, started);
+                self.audit(mode, "would_refuse", StatementKind::Other, "execute", &tables, Some("tenant_mismatch"), Some(&detail), Some(&self.stmts[&client_id].sql), None, started);
                 Counters::inc(&self.shared.counters.statements_would_refuse);
             }
         }

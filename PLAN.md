@@ -349,8 +349,13 @@ analysis.
 - **strict:** enforce, and also refuse statements that already carry a tenant
   condition with another value.
 
-The mode can be set globally and overridden per database, so a team can enforce on
-one schema while it observes another.
+The mode can be set globally and overridden per database (`[policy.databases]`),
+so a team can enforce on one schema while it observes another. A statement runs
+under the strictest mode among the session's current database and every guarded
+database it names (`USE` and `COM_INIT_DB` count their target); the server's own
+schemas do not count. Naming a laxer database never lowers the mode. A token bind
+uses the current database's mode. A prepared statement is prepared again when the
+session moves to a database with another mode.
 
 ---
 
