@@ -1,5 +1,8 @@
 # tenant-guard example configuration.
 # Copy to tenant-guard.toml and adjust. Relative paths are relative to this file.
+# After editing, `tenant-guard reload` (or SIGHUP, or POST /reload on admin_addr)
+# applies [tables], [tenancy] (not id_type), [policy] mode, [token], the frontend
+# users and [listen.tls] without a restart; the other settings need one.
 
 [listen]
 addr = "127.0.0.1:3307"          # applications connect here

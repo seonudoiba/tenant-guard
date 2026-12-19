@@ -5,6 +5,7 @@
 //! transactions, variables and prepared statements belong to the connection.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tg_observe::{AuditEvent, Counters, now_ms};
@@ -20,7 +21,7 @@ use tg_protocol::{Packet, PacketStream, ProtocolError};
 use tg_sql::{Analysis, CacheResult, Context, Outcome, Reason, Refusal, StatementKind};
 use tokio::net::TcpStream;
 
-use crate::{Conn, ProxyError, Shared};
+use crate::{Conn, Live, ProxyError, Shared};
 
 type Io = PacketStream<Stream<Conn>>;
 type R<T> = Result<T, ProxyError>;
@@ -42,10 +43,15 @@ struct Stmt {
     /// Tenant the statement was rewritten for; a different session tenant means
     /// it must be prepared again.
     tenant: Option<Tenant>,
+    /// Config generation it was rewritten under; after a reload it is
+    /// prepared again under the new registry.
+    generation: u64,
 }
 
 struct Session<'a> {
     shared: &'a Shared,
+    /// The policy generation for the current command (taken afresh for each).
+    live: Arc<Live>,
     conn_id: u32,
     caps: u32,
     client: Io,
@@ -79,12 +85,15 @@ enum Plan {
 
 pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
     let cfg = &shared.cfg;
+    let live = shared.live();
+    let policy = &live.policy;
     let local = stream.is_local();
     let mut client = PacketStream::new(Stream::Plain(stream), cfg.max_packet);
     client.set_local(local);
     let offered = cap::OFFERED & (shared.backend_caps | cap::CONNECT_ATTRS);
     let accepted =
-        accept_client(&mut client, &cfg.users, conn_id, &shared.server_version, offered, cfg.client_tls.as_ref()).await?;
+        accept_client(&mut client, &policy.users, conn_id, &shared.server_version, offered, policy.client_tls.as_ref())
+            .await?;
     if accepted.tls {
         Counters::inc(&shared.counters.connections_tls);
     }
@@ -94,7 +103,7 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
 
     let database = accepted.handshake.database.clone().or_else(|| cfg.default_database.clone());
     if let Some(db) = &database {
-        if cfg.mode.enforces() && !cfg.registry.guards_schema(db) {
+        if policy.mode.enforces() && !policy.registry.guards_schema(db) {
             let msg = format!("tenant-guard: foreign_schema database `{db}` is not guarded");
             client.write_flush(accepted.next_seq, &err_packet(1044, "42000", &msg)).await?;
             return Ok(());
@@ -144,9 +153,10 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
         client.write_flush(accepted.next_seq, &err_packet(1105, "HY000", &msg)).await?;
         return Err(e);
     }
-    let pinned = cfg.pinned.get(&accepted.handshake.username).cloned();
+    let pinned = policy.pinned.get(&accepted.handshake.username).cloned();
     let mut s = Session {
         shared,
+        live: live.clone(),
         conn_id,
         // Packet formats must match on both sides.
         caps: accepted.capabilities & info.capabilities,
@@ -189,7 +199,7 @@ async fn check_sql_mode(backend: &mut Io, caps: u32) -> R<()> {
 
 impl Session<'_> {
     fn mode(&self) -> Mode {
-        self.shared.cfg.mode
+        self.live.policy.mode
     }
 
     async fn command_loop(&mut self) -> R<()> {
@@ -199,6 +209,8 @@ impl Session<'_> {
                 Err(ProtocolError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e.into()),
             };
+            // A reload takes effect from the next command on.
+            self.live = self.shared.live();
             // Whatever set it (a SET we did not foresee, a stored routine, the
             // server's global sql_mode), from here on the rewriter's view of string
             // literals would be wrong. End the session instead.
@@ -254,11 +266,16 @@ impl Session<'_> {
     // ------------------------------------------------------------ decisions
 
     fn analyze(&self, sql: &str) -> Analysis {
-        let cfg = &self.shared.cfg;
+        let live = &self.live;
         let unbound = Tenant::One(UNBOUND);
         let tenant = self.binding.as_ref().map(|b| &b.tenant).unwrap_or(&unbound);
-        let ctx = Context { registry: &cfg.registry, tenant, strict: cfg.mode == Mode::Strict, mariadb: self.mariadb };
-        let (mut a, how) = self.shared.plan_cache.analyze(sql, &ctx);
+        let ctx = Context {
+            registry: &live.policy.registry,
+            tenant,
+            strict: live.policy.mode == Mode::Strict,
+            mariadb: self.mariadb,
+        };
+        let (mut a, how) = live.plan_cache.analyze(sql, &ctx);
         self.last_cache.set(how);
         if self.binding.is_none() && !matches!(a.outcome, Outcome::Bind { .. } | Outcome::Refuse(_)) {
             // Before a tenant is bound, only statements that touch no table run.
@@ -372,9 +389,9 @@ impl Session<'_> {
 
     /// Verifies a token and checks that this session may switch to its tenant.
     fn verify_token(&self, token_text: &str) -> Result<Binding, Refusal> {
-        let cfg = &self.shared.cfg;
+        let policy = &self.live.policy;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        token::verify(&cfg.keys, token_text, cfg.registry.id_type, now)
+        token::verify(&policy.keys, token_text, policy.registry.id_type, now)
             .map_err(|e| match e {
                 TokenError::Expired => Refusal::new(Reason::BadBind, "expired_token"),
                 other => Refusal::new(Reason::BadBind, format!("bad_token: {other}")),
@@ -472,7 +489,7 @@ impl Session<'_> {
         }
         if !new.tenant.is_platform() {
             if let Some(db) = &self.current_db {
-                if !self.shared.cfg.registry.guards_schema(db) {
+                if !self.live.policy.registry.guards_schema(db) {
                     return Err(Refusal::new(Reason::ForeignSchema, format!("current database `{db}` is not guarded")));
                 }
             }
@@ -511,7 +528,7 @@ impl Session<'_> {
     async fn on_init_db(&mut self, p: Packet) -> R<()> {
         let db = String::from_utf8_lossy(&p.payload[1..]).into_owned();
         let tenant_session = self.binding.as_ref().is_none_or(|b| !b.tenant.is_platform());
-        if tenant_session && !self.shared.cfg.registry.guards_schema(&db) && self.mode().enforces() {
+        if tenant_session && !self.live.policy.registry.guards_schema(&db) && self.mode().enforces() {
             return self.reply_err(1, Reason::ForeignSchema, &format!("database `{db}` is not guarded")).await;
         }
         if self.forward_simple(&p.payload).await? {
@@ -552,6 +569,7 @@ impl Session<'_> {
                         raw_types: None,
                         needs_types: false,
                         tenant: self.binding.as_ref().map(|b| b.tenant.clone()),
+                        generation: self.live.generation,
                     },
                 );
             }
@@ -606,9 +624,10 @@ impl Session<'_> {
             return Ok(());
         };
 
-        // Prepared for another tenant (or before binding): prepare again.
+        // Prepared for another tenant (or before binding), or under an older
+        // config: prepare again.
         let current = self.binding.as_ref().map(|b| b.tenant.clone());
-        if st.tenant != current {
+        if st.tenant != current || st.generation != self.live.generation {
             let sql = st.sql.clone();
             let a = self.analyze(&sql);
             let (plan, checks) = self.plan(&sql, &a, "reprepare", started);
@@ -621,7 +640,7 @@ impl Session<'_> {
             };
             let old_backend = st.backend_id;
             let Some((backend_id, num_params)) = self.prepare_backend(&text, None).await? else {
-                return self.reply_err(1, Reason::Unsupported, "statement could not be prepared again for the new tenant").await;
+                return self.reply_err(1, Reason::Unsupported, "statement could not be prepared again for the new tenant or config").await;
             };
             let mut close = vec![com::STMT_CLOSE];
             close.extend_from_slice(&old_backend.to_le_bytes());
@@ -633,6 +652,7 @@ impl Session<'_> {
             st.backend_id = backend_id;
             st.param_checks = checks;
             st.tenant = current;
+            st.generation = self.live.generation;
             st.needs_types = true;
         }
 

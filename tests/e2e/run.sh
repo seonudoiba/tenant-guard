@@ -72,6 +72,10 @@ if command -v node >/dev/null && command -v npm >/dev/null; then
   node "$HERE/binding.mjs" "$(winpath "$NODE_DIR")" 33307 "$(winpath "$WORK/secrets/test-ca.pem")" "$(winpath "$WORK/audit.jsonl")" \
     "$("$TG" -c "$C" token sign --tenant 1 --actor user:7)" "$("$TG" -c "$C" token sign --tenant 2)" \
     "$("$TG" -c "$C" token sign --tenant '*:ro' --actor job:report)" "$("$TG" -c "$C" token sign --tenant 1 --ttl 0)" || bind=$?
+  echo
+  echo "Config reload (reload.mjs):"
+  node "$HERE/reload.mjs" "$(winpath "$NODE_DIR")" 33307 39307 "$(winpath "$WORK/secrets/test-ca.pem")" \
+    "$(winpath "$C")" "$(winpath "$TG")" || bind=$?
 else
   echo "  skipped: needs node and npm"
 fi

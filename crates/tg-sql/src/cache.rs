@@ -105,12 +105,19 @@ pub struct CacheStats {
 
 pub struct PlanCache {
     inner: Option<Cache<Key, Arc<Entry>>>,
-    pub stats: CacheStats,
+    /// Shared with the cache that replaces this one on a config reload, so the
+    /// counters keep counting.
+    pub stats: Arc<CacheStats>,
 }
 
 impl PlanCache {
     /// A cache holding up to about `max_bytes` of shapes and templates; 0 disables it.
     pub fn new(max_bytes: u64) -> Self {
+        Self::with_stats(max_bytes, Arc::default())
+    }
+
+    /// An empty cache that counts into `stats` (those of the cache it replaces).
+    pub fn with_stats(max_bytes: u64, stats: Arc<CacheStats>) -> Self {
         let inner = (max_bytes > 0).then(|| {
             Cache::builder()
                 .max_capacity(max_bytes)
@@ -130,7 +137,7 @@ impl PlanCache {
                 })
                 .build()
         });
-        PlanCache { inner, stats: CacheStats::default() }
+        PlanCache { inner, stats }
     }
 
     pub fn entries(&self) -> u64 {

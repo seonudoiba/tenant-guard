@@ -91,6 +91,11 @@ check "a client may still ask for TLS on the socket" "1" "$(NO_TLS=$WITH_TLS q a
 METRICS=$(in_db bash -c 'exec 3<>/dev/tcp/127.0.0.1/39307; printf "GET /metrics HTTP/1.0\r\n\r\n" >&3; cat <&3')
 check "and the proxy counts it as TLS" "1" "$(echo "$METRICS" | grep -c '^tg_connections_tls_total 1')"
 
+echo "Reload on SIGHUP:"
+in_db kill -HUP "$PID"; sleep 0.5
+check "SIGHUP reloads the config" "1" "$(in_db grep -c 'config reloaded (generation 2)' $D/proxy.log)"
+check "and the proxy still answers" "1" "$(q app app-test-pw "SELECT 1")"
+
 echo "Isolation over the socket:"
 check "tenant 1 sees only its orders" "1" "$(q app app-test-pw "SET @__tenant = '$T1'; SELECT DISTINCT tenant_id FROM orders")"
 check "tenant 2 sees only its orders" "2" "$(q app app-test-pw "SET @__tenant = '$T2'; SELECT DISTINCT tenant_id FROM orders")"

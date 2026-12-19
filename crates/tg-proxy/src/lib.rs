@@ -9,8 +9,8 @@ pub use conn::Conn;
 pub use conn::UnixSocket;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use tg_observe::{AuditLog, Counters};
 use tg_policy::{Mode, Registry, TokenKeys};
@@ -22,26 +22,40 @@ use tg_sql::PlanCache;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 
-/// Everything a session needs, shared by all connections.
+/// Settings fixed for the life of the process.
 pub struct ProxyConfig {
     pub backend_addr: String,
     pub backend_user: String,
     pub backend_password: String,
     /// Database used when the client does not name one.
     pub default_database: Option<String>,
+    pub max_packet: usize,
+    /// Plan cache size in bytes; 0 disables the cache.
+    pub plan_cache_bytes: u64,
+    /// TLS to the database.
+    pub backend_tls: BackendTls,
+}
+
+/// Settings a config reload replaces.
+pub struct Policy {
     pub mode: Mode,
     pub registry: Registry,
     pub keys: TokenKeys,
     pub users: Users,
     /// Logins pinned to a tenant (user-mapping binding), by login name.
     pub pinned: HashMap<String, tg_policy::Binding>,
-    pub max_packet: usize,
-    /// Plan cache size in bytes; 0 disables the cache.
-    pub plan_cache_bytes: u64,
     /// TLS for application connections.
     pub client_tls: Option<ClientTls>,
-    /// TLS to the database.
-    pub backend_tls: BackendTls,
+}
+
+/// One generation of the policy, with the plan cache built under it. A session
+/// takes one for each command, so a reload never mixes two configs in one
+/// decision, and plans made under an old registry are never reused.
+pub struct Live {
+    pub policy: Policy,
+    pub plan_cache: PlanCache,
+    /// 1 at startup, then one more for each reload.
+    pub generation: u64,
 }
 
 /// Frontend users, their password hashes, and the caching_sha2_password cache.
@@ -51,12 +65,25 @@ pub struct Users {
     /// SHA256(SHA256(pw)) for salted users after a full authentication, so later
     /// logins take the fast path. Cleared when the process restarts.
     cache: Mutex<HashMap<String, [u8; 32]>>,
-    rsa: Option<ServerRsaKey>,
+    rsa: Option<Arc<ServerRsaKey>>,
 }
 
 impl Users {
-    pub fn new(users: HashMap<String, Credentials>, rsa: Option<ServerRsaKey>) -> Self {
+    pub fn new(users: HashMap<String, Credentials>, rsa: Option<Arc<ServerRsaKey>>) -> Self {
         Users { users, cache: Mutex::default(), rsa }
+    }
+
+    /// The RSA key, kept across reloads (clients may have pinned its public half).
+    pub fn rsa(&self) -> Option<Arc<ServerRsaKey>> {
+        self.rsa.clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.users.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.users.is_empty()
     }
 }
 
@@ -85,7 +112,7 @@ impl UserStore for Users {
     }
 
     fn rsa_key(&self) -> Option<&ServerRsaKey> {
-        self.rsa.as_ref()
+        self.rsa.as_deref()
     }
 }
 
@@ -93,7 +120,9 @@ pub struct Shared {
     pub cfg: ProxyConfig,
     pub audit: AuditLog,
     pub counters: Counters,
-    pub plan_cache: PlanCache,
+    live: RwLock<Arc<Live>>,
+    reloads_ok: AtomicU64,
+    reloads_failed: AtomicU64,
     next_conn: AtomicU32,
     /// From the backend's greeting, read at startup.
     backend_caps: u32,
@@ -102,7 +131,7 @@ pub struct Shared {
 
 impl Shared {
     /// Connects to the backend once to learn its version and capabilities.
-    pub async fn new(cfg: ProxyConfig, audit: AuditLog) -> Result<Self, ProxyError> {
+    pub async fn new(cfg: ProxyConfig, policy: Policy, audit: AuditLog) -> Result<Self, ProxyError> {
         let stream = TcpStream::connect(&cfg.backend_addr)
             .await
             .map_err(|source| ProxyError::Backend { addr: cfg.backend_addr.clone(), source })?;
@@ -114,12 +143,14 @@ impl Shared {
             version = %hs.server_version,
             backend_offers_tls = hs.capabilities & tg_protocol::consts::cap::SSL != 0,
             backend_tls = ?cfg.backend_tls.mode,
-            client_tls = cfg.client_tls.as_ref().map_or("off", |t| if t.required { "required" } else { "optional" }),
+            client_tls = policy.client_tls.as_ref().map_or("off", |t| if t.required { "required" } else { "optional" }),
             "backend reachable"
         );
         let plan_cache = PlanCache::new(cfg.plan_cache_bytes);
         Ok(Shared {
-            plan_cache,
+            live: RwLock::new(Arc::new(Live { policy, plan_cache, generation: 1 })),
+            reloads_ok: AtomicU64::new(0),
+            reloads_failed: AtomicU64::new(0),
             server_version: format!("{}-tenant-guard", hs.server_version),
             backend_caps: hs.capabilities,
             cfg,
@@ -131,9 +162,34 @@ impl Shared {
 }
 
 impl Shared {
+    /// The current policy generation.
+    pub fn live(&self) -> Arc<Live> {
+        // A poisoned lock still holds a whole Arc: swapping one in cannot panic halfway.
+        self.live.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Puts `policy` in force for every command from now on, with an empty plan
+    /// cache. Sessions keep their binding; prepared statements are prepared
+    /// again on their next execution. Returns the new generation.
+    pub fn reload(&self, policy: Policy) -> u64 {
+        let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+        let stats = live.plan_cache.stats.clone();
+        let generation = live.generation + 1;
+        let plan_cache = PlanCache::with_stats(self.cfg.plan_cache_bytes, stats);
+        *live = Arc::new(Live { policy, plan_cache, generation });
+        self.reloads_ok.fetch_add(1, Ordering::Relaxed);
+        generation
+    }
+
+    /// Counts a reload that was refused (the new config did not load).
+    pub fn reload_failed(&self) {
+        self.reloads_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Prometheus text for `/metrics`.
     pub fn metrics(&self) -> String {
-        let s = &self.plan_cache.stats;
+        let live = self.live();
+        let s = &live.plan_cache.stats;
         let g = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
         let mut out = self.counters.prometheus();
         out.push_str(&format!(
@@ -148,7 +204,17 @@ impl Shared {
             g(&s.misses),
             g(&s.uncacheable),
             g(&s.bypass),
-            self.plan_cache.entries()
+            live.plan_cache.entries()
+        ));
+        out.push_str(&format!(
+            "# HELP tg_config_reloads_total Config reloads, by result.\n# TYPE tg_config_reloads_total counter\n\
+             tg_config_reloads_total{{result=\"ok\"}} {}\n\
+             tg_config_reloads_total{{result=\"failed\"}} {}\n\
+             # HELP tg_config_generation The config in force: 1 at startup, one more per reload.\n# TYPE tg_config_generation gauge\n\
+             tg_config_generation {}\n",
+            g(&self.reloads_ok),
+            g(&self.reloads_failed),
+            live.generation
         ));
         out
     }

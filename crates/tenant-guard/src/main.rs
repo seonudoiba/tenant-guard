@@ -4,6 +4,7 @@ mod admin;
 mod check;
 mod config;
 mod draft;
+mod reload;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
 use tg_observe::AuditLog;
 use tg_policy::{Tenant, TenantId, registry::IdType, token};
-use tg_proxy::{ProxyConfig, Shared, Users};
+use tg_proxy::{ProxyConfig, Shared};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -35,6 +36,9 @@ enum Command {
     Run,
     /// Load and validate the configuration, then exit.
     CheckConfig,
+    /// Ask the running proxy to reload its configuration (through the admin
+    /// endpoint; SIGHUP does the same on Unix).
+    Reload,
     /// Signed tenant tokens.
     Token {
         #[command(subcommand)]
@@ -157,8 +161,7 @@ async fn main() -> anyhow::Result<()> {
         Command::CheckConfig => {
             let reg = cfg.registry()?;
             cfg.keys(&base)?;
-            cfg.users()?;
-            cfg.pinned_users()?;
+            reload::policy(&cfg, &base, None)?;
             cfg.backend_password(&base)?;
             let client_tls = cfg.client_tls(&base)?;
             cfg.backend_tls(&base)?;
@@ -196,7 +199,8 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Command::Run => run(cfg, &base).await,
+        Command::Run => run(cfg, &cli.config, &base).await,
+        Command::Reload => reload::request(&cfg).await,
         Command::Registry { .. } | Command::HashPassword { .. } => unreachable!("handled above"),
     }
 }
@@ -271,11 +275,8 @@ async fn registry(command: RegistryCommand, config: &Path, base: &Path) -> anyho
     }
 }
 
-async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
-    let registry = cfg.registry()?;
-    let keys = cfg.keys(base)?;
-    let users = cfg.users()?;
-    let rsa = cfg.rsa_key(base, &users)?;
+async fn run(cfg: Config, path: &Path, base: &Path) -> anyhow::Result<()> {
+    let policy = reload::policy(&cfg, base, None)?;
     let backend_password = cfg.backend_password(base)?;
     let audit = match cfg.audit.path.as_str() {
         "-" => AuditLog::stdout(cfg.audit.log_passes).context("starting the audit writer")?,
@@ -289,17 +290,24 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
         backend_user: cfg.backend.user.clone(),
         backend_password,
         default_database: cfg.backend.database.clone(),
-        mode: cfg.policy.mode,
-        registry,
-        keys,
-        users: Users::new(users, rsa),
-        pinned: cfg.pinned_users()?,
         max_packet: cfg.limits.max_packet_mb << 20,
         plan_cache_bytes: cfg.limits.plan_cache_mb << 20,
-        client_tls: cfg.client_tls(base)?,
         backend_tls: cfg.backend_tls(base)?,
     };
-    let shared = Arc::new(Shared::new(proxy_cfg, audit).await?);
+    let shared = Arc::new(Shared::new(proxy_cfg, policy, audit).await?);
+    let reloader = Arc::new(reload::Reloader::new(path, base, &cfg, shared.clone()));
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut hup = signal(SignalKind::hangup()).context("installing the SIGHUP handler")?;
+        let reloader = reloader.clone();
+        tokio::spawn(async move {
+            while hup.recv().await.is_some() {
+                // Logged and counted inside.
+                let _ = reloader.reload();
+            }
+        });
+    }
 
     let tcp_addr = cfg.listen.tcp_addr();
     let socket = cfg.listen.unix_socket(base)?;
@@ -331,7 +339,7 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
         "tenant-guard started"
     );
 
-    tokio::spawn(admin::serve(admin, shared.clone()));
+    tokio::spawn(admin::serve(admin, shared.clone(), reloader));
     let tcp = async {
         match listener {
             Some(l) => tg_proxy::serve(l, shared.clone()).await.context("TCP listener failed"),

@@ -1,4 +1,5 @@
-//! Admin endpoint: `/healthz` and `/metrics` over plain HTTP/1.1.
+//! Admin endpoint over plain HTTP/1.1: `GET /healthz`, `GET /metrics`, and
+//! `POST /reload` (re-read the config file; see reload.rs).
 
 use std::sync::Arc;
 
@@ -6,10 +7,13 @@ use tg_proxy::Shared;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
+use crate::reload::Reloader;
+
+pub async fn serve(listener: TcpListener, shared: Arc<Shared>, reloader: Arc<Reloader>) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else { continue };
         let shared = shared.clone();
+        let reloader = reloader.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 1024];
             let n = match stream.read(&mut buf).await {
@@ -17,10 +21,19 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
                 Err(_) => return,
             };
             let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req.split_whitespace().nth(1).unwrap_or("/");
-            let (status, ctype, body) = match path {
-                "/healthz" => ("200 OK", "text/plain", "ok\n".to_owned()),
-                "/metrics" => ("200 OK", "text/plain; version=0.0.4", shared.metrics()),
+            let mut words = req.split_whitespace();
+            let method = words.next().unwrap_or("");
+            let path = words.next().unwrap_or("/");
+            let (status, ctype, body) = match (method, path) {
+                ("GET", "/healthz") => ("200 OK", "text/plain", "ok\n".to_owned()),
+                ("GET", "/metrics") => ("200 OK", "text/plain; version=0.0.4", shared.metrics()),
+                // Reading files is quick, but keep it off the async workers.
+                ("POST", "/reload") => match tokio::task::spawn_blocking(move || reloader.reload()).await {
+                    Ok(Ok(msg)) => ("200 OK", "text/plain", format!("{msg}\n")),
+                    Ok(Err(e)) => ("500 Internal Server Error", "text/plain", format!("reload refused: {e:#}\n")),
+                    Err(_) => ("500 Internal Server Error", "text/plain", "reload failed\n".to_owned()),
+                },
+                (_, "/reload") => ("405 Method Not Allowed", "text/plain", "use POST\n".to_owned()),
                 _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
             };
             let resp = format!(

@@ -217,6 +217,18 @@ tenant-guard check-config
 sudo systemctl start tenant-guard
 ```
 
+**Changing the config later** does not need a restart. Edit the file, then
+reload, with `tenant-guard reload`, SIGHUP (`kill -HUP <pid>`), or
+`POST /reload` on the admin endpoint. The table registry, the mode, token keys
+(rotate with `previous_secret_file`), frontend users and the client TLS
+certificate are replaced; every open connection follows the new config from its
+next statement, and prepared statements are prepared again under it. A config
+that does not load is refused and the running one stays in force. Listen
+addresses, the backend, `[audit]`, `[limits]`, `tenancy.id_type` and the RSA key
+need a restart; a reload says so if they changed. Sessions stay bound to the
+tenant they had, and a login removed from the config keeps its open connections,
+as in MySQL.
+
 ### 4. Change two things in your app
 
 Point the database port at `3307` instead of `3306`. Then, after connecting, tell

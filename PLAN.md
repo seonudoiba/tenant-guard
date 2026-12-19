@@ -477,7 +477,7 @@ tenant-guard/
 │   │   │   ├── derived_check.rs  # foreign key ownership checks for derived inserts
 │   │   │   ├── plan_cache.rs     # moka
 │   │   │   ├── relay.rs          # streamed result sets
-│   │   │   ├── reload.rs         # SIGHUP / admin reload of config and registry
+│   │   │   ├── reload.rs         # SIGHUP / admin / `tenant-guard reload`: registry, mode, keys, users, client TLS
 │   │   │   └── shutdown.rs       # graceful drain
 │   │   └── tests/
 │   │
