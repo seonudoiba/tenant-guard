@@ -34,8 +34,14 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listen {
-    #[serde(default = "default_listen")]
-    pub addr: String,
+    /// TCP address for applications. Default 127.0.0.1:3307, or none when
+    /// `socket` is set.
+    pub addr: Option<String>,
+    /// Unix socket for applications on the same host (Unix systems only).
+    pub socket: Option<PathBuf>,
+    /// Permissions of the socket file, in octal (TOML 0o660).
+    #[serde(default = "default_socket_mode")]
+    pub socket_mode: u32,
     #[serde(default = "default_admin")]
     pub admin_addr: String,
     /// TLS for application connections. Without it, clients connect in plain text.
@@ -44,8 +50,50 @@ pub struct Listen {
 
 impl Default for Listen {
     fn default() -> Self {
-        Listen { addr: default_listen(), admin_addr: default_admin(), tls: None }
+        Listen {
+            addr: None,
+            socket: None,
+            socket_mode: default_socket_mode(),
+            admin_addr: default_admin(),
+            tls: None,
+        }
     }
+}
+
+impl Listen {
+    /// The TCP address to listen on, if any.
+    pub fn tcp_addr(&self) -> Option<String> {
+        match (&self.addr, &self.socket) {
+            (Some(a), _) => Some(a.clone()),
+            (None, None) => Some(default_listen()),
+            (None, Some(_)) => None,
+        }
+    }
+
+    /// The socket path (relative to the config file) and its mode, checked.
+    pub fn unix_socket(&self, base: &Path) -> anyhow::Result<Option<(PathBuf, u32)>> {
+        let Some(p) = &self.socket else { return Ok(None) };
+        if cfg!(not(unix)) {
+            bail!("listen.socket needs a Unix system; use listen.addr here");
+        }
+        if self.socket_mode > 0o777 {
+            bail!("listen.socket_mode {} is not a permission mode: write it in octal, like 0o660", self.socket_mode);
+        }
+        if self.socket_mode & 0o200 == 0 {
+            // connect() needs write permission on the socket.
+            bail!("listen.socket_mode {:#o} does not let even the owner connect (it needs 0o200)", self.socket_mode);
+        }
+        let path = resolve(base, p);
+        // Linux allows 107 bytes in sun_path; macOS 103.
+        if path.as_os_str().len() > 103 {
+            bail!("listen.socket path {} is too long for a Unix socket (at most 103 bytes)", path.display());
+        }
+        Ok(Some((path, self.socket_mode)))
+    }
+}
+
+fn default_socket_mode() -> u32 {
+    0o660
 }
 
 #[derive(Debug, Deserialize)]
@@ -431,5 +479,35 @@ mod tests {
         // The default is preferred, with no certificate check.
         let d = backend_tls_from(&BackendTlsConfig::default(), "db:3306", Path::new(".")).expect("default");
         assert_eq!(d.mode, BackendTlsMode::Preferred);
+    }
+
+    #[test]
+    fn listen_on_tcp_a_socket_or_both() {
+        let listen = |body: &str| -> Listen { toml::from_str(body).expect("parse") };
+        let base = Path::new("/etc/tenant-guard");
+        // No section: TCP on the default address only.
+        let l = Listen::default();
+        assert_eq!(l.tcp_addr().as_deref(), Some("127.0.0.1:3307"));
+        assert!(l.unix_socket(base).unwrap().is_none());
+        // A socket alone turns TCP off; with addr too, both listen.
+        let only = listen("socket = \"run/tg.sock\"");
+        assert_eq!(only.tcp_addr(), None);
+        let both = listen("socket = \"/run/tg.sock\"\naddr = \"0.0.0.0:3307\"\nsocket_mode = 0o666");
+        assert_eq!(both.tcp_addr().as_deref(), Some("0.0.0.0:3307"));
+        assert_eq!(both.socket_mode, 0o666);
+        if cfg!(unix) {
+            // Relative to the config file; the mode defaults to 0o660.
+            let (path, mode) = only.unix_socket(base).unwrap().unwrap();
+            assert_eq!(path, base.join("run/tg.sock"));
+            assert_eq!(mode, 0o660);
+            // 660 written in decimal is not a mode.
+            assert!(listen("socket = \"/run/tg.sock\"\nsocket_mode = 660").unix_socket(base).is_err());
+            // Nobody could connect.
+            assert!(listen("socket = \"/run/tg.sock\"\nsocket_mode = 0o444").unix_socket(base).is_err());
+            let long = format!("socket = \"/{}\"", "d".repeat(120));
+            assert!(listen(&long).unix_socket(base).is_err());
+        } else {
+            assert!(only.unix_socket(base).is_err(), "a socket needs a Unix system");
+        }
     }
 }

@@ -5,6 +5,15 @@
 addr = "127.0.0.1:3307"          # applications connect here
 admin_addr = "127.0.0.1:9307"    # GET /healthz, GET /metrics
 
+# A Unix socket for applications on the same host (Linux and other Unix systems).
+# With socket and no addr, the proxy listens on the socket only; with both, on
+# both. As in MySQL, a socket counts as a secure transport: TLS is not required
+# on it, and caching_sha2 logins send the password in clear, with no RSA key.
+# The file is replaced if a killed proxy left it behind, and removed on shutdown
+# (SIGTERM or Ctrl-C).
+# socket = "/run/tenant-guard/mysqld.sock"
+# socket_mode = 0o660              # owner and group may connect (the default)
+
 # TLS for application connections. Without this section clients connect in plain
 # text, which is fine on localhost or a Unix-socket-only host.
 # [listen.tls]

@@ -171,6 +171,8 @@ are refused, so they fail closed. Each line starts with a stable code, such as
 [listen]
 addr = "127.0.0.1:3307"
 admin_addr = "127.0.0.1:9307"     # /healthz, /readyz, /metrics
+# socket = "/run/tenant-guard/mysqld.sock"   # Unix socket, on its own or with addr
+# socket_mode = 0o660                         # who may connect (default owner and group)
 
 [listen.tls]                      # optional: TLS for application connections
 cert = "/etc/tenant-guard/proxy-cert.pem"
@@ -372,6 +374,11 @@ scripts. Listed MariaDB sequences work (`NEXTVAL`, `NEXT VALUE FOR`, `LASTVAL`),
 and so do per-tenant ones, including `SETVAL`.
 MariaDB-only syntax the parser does not read is refused, not passed:
 `SET STATEMENT … FOR`, `FOR SYSTEM_TIME` and `TABLE t`.
+
+The Unix socket listener is tested on Linux: `tests/e2e/linux.sh` builds and
+tests in Docker (from any system), and `tests/e2e/socket.sh` runs that build
+inside the database container, with the `mysql` and `mariadb` clients
+connecting over the socket.
 
 Two generated-input tests look for what hand-written cases miss:
 

@@ -1,7 +1,12 @@
 //! The running proxy: accepts application connections, binds them to a tenant,
 //! runs every statement through the rewriter and relays results.
 
+mod conn;
 mod session;
+
+pub use conn::Conn;
+#[cfg(unix)]
+pub use conn::UnixSocket;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -159,20 +164,35 @@ pub enum ProxyError {
     LexicalSqlMode(&'static str),
 }
 
-/// Accepts connections until the listener fails.
+/// Accepts TCP connections until the listener fails.
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> std::io::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
-        let shared = shared.clone();
-        let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(async move {
-            Counters::inc(&shared.counters.connections_total);
-            Counters::inc(&shared.counters.connections_active);
-            if let Err(e) = session::run(stream, conn_id, &shared).await {
-                warn!(conn = conn_id, %peer, error = %e, "session ended with an error");
-            }
-            Counters::dec(&shared.counters.connections_active);
-        });
+        spawn_session(Conn::Tcp(stream), peer.to_string(), &shared);
     }
+}
+
+/// Accepts connections on a Unix socket until it fails. They count as a secure
+/// transport, as in MySQL: TLS is not required and passwords may come in clear.
+#[cfg(unix)]
+pub async fn serve_unix(socket: &UnixSocket, shared: Arc<Shared>) -> std::io::Result<()> {
+    let peer = format!("unix:{}", socket.path().display());
+    loop {
+        let stream = socket.accept().await?;
+        spawn_session(Conn::Unix(stream), peer.clone(), &shared);
+    }
+}
+
+fn spawn_session(conn: Conn, peer: String, shared: &Arc<Shared>) {
+    let shared = shared.clone();
+    let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+    tokio::spawn(async move {
+        Counters::inc(&shared.counters.connections_total);
+        Counters::inc(&shared.counters.connections_active);
+        if let Err(e) = session::run(conn, conn_id, &shared).await {
+            warn!(conn = conn_id, %peer, error = %e, "session ended with an error");
+        }
+        Counters::dec(&shared.counters.connections_active);
+    });
 }

@@ -275,6 +275,9 @@ pub enum LoginMethod {
     Sha2FullTls,
     /// caching_sha2_password full authentication with the RSA key.
     Sha2FullRsa,
+    /// caching_sha2_password full authentication over a Unix socket (the
+    /// password comes in clear, as over TLS).
+    Sha2FullSocket,
 }
 
 impl LoginMethod {
@@ -284,6 +287,7 @@ impl LoginMethod {
             LoginMethod::Sha2Fast => "sha2_fast",
             LoginMethod::Sha2FullTls => "sha2_full_tls",
             LoginMethod::Sha2FullRsa => "sha2_full_rsa",
+            LoginMethod::Sha2FullSocket => "sha2_full_socket",
         }
     }
 }
@@ -330,7 +334,8 @@ where
             p = io.read().await?;
         }
     }
-    if tls.is_some_and(|t| t.required) && !io.is_tls() {
+    // A Unix socket is a secure transport, as in MySQL's require_secure_transport.
+    if tls.is_some_and(|t| t.required) && !io.is_secure() {
         // ER_SECURE_TRANSPORT_REQUIRED, as MySQL with require_secure_transport.
         let msg = "Connections using insecure transport are prohibited (tenant-guard requires TLS)";
         io.write_flush(p.seq.wrapping_add(1), &err_packet(3159, "HY000", msg)).await?;
@@ -390,7 +395,13 @@ where
                 method = LoginMethod::Sha2Fast;
                 true
             } else {
-                method = if io.is_tls() { LoginMethod::Sha2FullTls } else { LoginMethod::Sha2FullRsa };
+                method = if io.is_tls() {
+                    LoginMethod::Sha2FullTls
+                } else if io.is_local() {
+                    LoginMethod::Sha2FullSocket
+                } else {
+                    LoginMethod::Sha2FullRsa
+                };
                 // As MySQL: anything else (a cold cache, a wrong password, an
                 // unknown user) goes to full authentication, so the answer
                 // never tells which users exist.
@@ -424,8 +435,8 @@ where
 }
 
 /// `caching_sha2_password` full authentication, server side: ask for the
-/// password, which comes in clear over TLS, or encrypted with our RSA key (sent
-/// first if the client asks for it). Returns the password, if one was read, and
+/// password, which comes in clear over TLS or a Unix socket, or encrypted with
+/// our RSA key (sent first if the client asks for it). Returns the password, if one was read, and
 /// the next sequence id.
 async fn full_auth<S, U>(
     io: &mut PacketStream<Stream<S>>,
@@ -439,7 +450,7 @@ where
 {
     io.write_flush(seq, &[0x01, 0x04]).await?;
     let mut p = io.read().await?;
-    if io.is_tls() {
+    if io.is_secure() {
         let mut pw = p.payload;
         if pw.last() == Some(&0) {
             pw.pop();
@@ -516,6 +527,7 @@ pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let tls = io.is_tls();
+    let secure = io.is_secure();
     let mut plugin = hs.auth_plugin.clone();
     let mut nonce = hs.nonce.clone();
     let scramble = |plugin: &str, nonce: &[u8]| -> Result<Vec<u8>> {
@@ -562,8 +574,9 @@ pub async fn connect_backend<S: AsyncRead + AsyncWrite + Unpin>(
             }
             Some(0x01) if plugin == CACHING_SHA2 => match p.payload.get(1) {
                 Some(3) => {} // fast auth succeeded; OK follows
-                Some(4) if tls => {
-                    // Full auth over TLS: the password itself, as MySQL clients do.
+                Some(4) if secure => {
+                    // Full auth over TLS or a Unix socket: the password itself,
+                    // as MySQL clients do.
                     let mut pw = login.password.as_bytes().to_vec();
                     pw.push(0);
                     io.write_flush(seq, &pw).await?;
@@ -661,13 +674,26 @@ mod tests {
         user: &'static str,
         password: &'static str,
     ) -> Result<()> {
+        login_over(store, user, password, false).await.map(|_| ())
+    }
+
+    /// Logs in over an in-memory pipe; `local` marks both ends as a Unix socket.
+    async fn login_over(
+        store: std::sync::Arc<Mixed>,
+        user: &'static str,
+        password: &'static str,
+        local: bool,
+    ) -> Result<AcceptedClient> {
         let (a, b) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(async move {
             let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
+            io.set_local(local);
             let acc = accept_client(&mut io, &*store, 1, "8.4.0", cap::OFFERED, None).await?;
-            finish_accept(&mut io, acc.next_seq).await
+            finish_accept(&mut io, acc.next_seq).await?;
+            Ok(acc)
         });
         let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
+        io.set_local(local);
         let login = BackendLogin {
             user,
             password,
@@ -681,7 +707,22 @@ mod tests {
         drop(io);
         let s = server.await.expect("server task");
         assert_eq!(r.is_ok(), s.is_ok(), "client and server disagree: {r:?} / {s:?}");
-        r
+        r.and(s)
+    }
+
+    #[tokio::test]
+    async fn full_auth_over_a_unix_socket_sends_the_password_in_clear() {
+        // No RSA key and no TLS: only a local connection can carry the password.
+        let store = Mixed::new(CACHING_SHA2, None);
+        assert!(denied(login_over(store.clone(), "salted", "wrong", true).await.map(|_| ())));
+        let acc = login_over(store.clone(), "salted", "pw", true).await.unwrap();
+        assert_eq!(acc.login, LoginMethod::Sha2FullSocket);
+        assert!(!acc.tls);
+        assert_eq!(store.remembered(), 1);
+        assert_eq!(login_over(store.clone(), "salted", "pw", true).await.unwrap().login, LoginMethod::Sha2Fast);
+        // The same store over TCP without TLS still cannot do full authentication.
+        let cold = Mixed::new(CACHING_SHA2, None);
+        assert!(denied(login_over(cold, "salted", "pw", false).await.map(|_| ())));
     }
 
     async fn login_as(greeting: &'static str, user: &'static str, password: &'static str) -> Result<()> {
@@ -976,6 +1017,25 @@ mod tests {
             let (info, acc) = run(Some(acceptor(&c, false)), None).await;
             assert!(!info.unwrap().tls);
             assert!(!acc.unwrap().tls);
+        }
+
+        #[tokio::test]
+        async fn a_unix_socket_counts_as_secure_transport() {
+            let c = Certs::new("sock");
+            let tls = acceptor(&c, true);
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let server = tokio::spawn(async move {
+                let mut io = PacketStream::new(Stream::Plain(a), 1 << 20);
+                io.set_local(true);
+                let acc = accept_client(&mut io, &Users, 1, "8.4.0", cap::OFFERED, Some(&tls)).await?;
+                finish_accept(&mut io, acc.next_seq).await?;
+                Ok::<_, ProtocolError>(acc)
+            });
+            let mut io = PacketStream::new(Stream::Plain(b), 1 << 20);
+            let info = connect_backend(&mut io, &login(None)).await;
+            drop(io);
+            assert!(!info.unwrap().tls, "a plain local client logs in although TLS is required");
+            assert!(!server.await.unwrap().unwrap().tls);
         }
 
         #[tokio::test]

@@ -139,7 +139,7 @@ pub struct Counters {
 }
 
 /// Login methods, the label of `tg_logins_total`.
-pub const LOGIN_LABELS: [&str; 4] = ["native", "sha2_fast", "sha2_full_tls", "sha2_full_rsa"];
+pub const LOGIN_LABELS: [&str; 5] = ["native", "sha2_fast", "sha2_full_tls", "sha2_full_rsa", "sha2_full_socket"];
 
 /// Plan cache results, the label of `tg_decision_seconds`.
 pub const DECISION_LABELS: [&str; 5] = ["hit", "miss", "uncacheable", "bypass", "disabled"];

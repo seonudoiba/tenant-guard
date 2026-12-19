@@ -41,11 +41,24 @@ pub struct PacketStream<S> {
     // Not a BufStream: upgrading to TLS needs the bytes already read ahead.
     io: BufReader<BufWriter<S>>,
     max_payload: usize,
+    /// The peer is on this host (a Unix socket): a secure transport, as MySQL
+    /// treats one.
+    local: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
     pub fn new(stream: S, max_payload: usize) -> Self {
-        PacketStream { io: BufReader::new(BufWriter::new(stream)), max_payload }
+        PacketStream { io: BufReader::new(BufWriter::new(stream)), max_payload, local: false }
+    }
+
+    /// Marks the connection as local (a Unix socket), which MySQL counts as a
+    /// secure transport: passwords may come in clear and TLS is not required.
+    pub fn set_local(&mut self, local: bool) {
+        self.local = local;
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local
     }
 
     pub fn get_ref(&self) -> &S {
@@ -108,6 +121,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> PacketStream<Stream<S>> {
     pub fn is_tls(&self) -> bool {
         self.get_ref().is_tls()
+    }
+
+    /// TLS, or a local socket: a password may cross it in clear.
+    pub fn is_secure(&self) -> bool {
+        self.is_tls() || self.local
     }
 
     /// Takes the plain socket out, with any bytes already read past the last

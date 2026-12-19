@@ -299,20 +299,86 @@ async fn run(cfg: Config, base: &Path) -> anyhow::Result<()> {
     };
     let shared = Arc::new(Shared::new(proxy_cfg, audit).await?);
 
-    let listener = TcpListener::bind(&cfg.listen.addr).await.with_context(|| format!("binding {}", cfg.listen.addr))?;
+    let tcp_addr = cfg.listen.tcp_addr();
+    let socket = cfg.listen.unix_socket(base)?;
+    let listener = match &tcp_addr {
+        Some(a) => Some(TcpListener::bind(a).await.with_context(|| format!("binding {a}"))?),
+        None => None,
+    };
+    #[cfg(unix)]
+    let socket = match socket {
+        Some((path, mode)) => Some(
+            tg_proxy::UnixSocket::bind(&path, mode).with_context(|| format!("binding socket {}", path.display()))?,
+        ),
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let _ = socket; // unix_socket() refused a socket here
     let admin = TcpListener::bind(&cfg.listen.admin_addr)
         .await
         .with_context(|| format!("binding {}", cfg.listen.admin_addr))?;
-    info!(listen = %cfg.listen.addr, admin = %cfg.listen.admin_addr, mode = ?cfg.policy.mode, "tenant-guard started");
+    #[cfg(unix)]
+    let socket_path = socket.as_ref().map(|s| s.path().display().to_string());
+    #[cfg(not(unix))]
+    let socket_path: Option<String> = None;
+    info!(
+        listen = tcp_addr.as_deref().unwrap_or("-"),
+        socket = socket_path.as_deref().unwrap_or("-"),
+        admin = %cfg.listen.admin_addr,
+        mode = ?cfg.policy.mode,
+        "tenant-guard started"
+    );
 
     tokio::spawn(admin::serve(admin, shared.clone()));
+    let tcp = async {
+        match listener {
+            Some(l) => tg_proxy::serve(l, shared.clone()).await.context("TCP listener failed"),
+            None => std::future::pending().await,
+        }
+    };
+    #[cfg(unix)]
+    let unix = async {
+        match &socket {
+            Some(s) => tg_proxy::serve_unix(s, shared.clone()).await.context("socket listener failed"),
+            None => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let unix = std::future::pending::<anyhow::Result<()>>();
     let result = tokio::select! {
-        r = tg_proxy::serve(listener, shared.clone()) => r.context("listener failed"),
-        _ = tokio::signal::ctrl_c() => {
+        r = tcp => r,
+        r = unix => r,
+        () = shutdown_signal() => {
             info!("shutting down");
             Ok(())
         }
     };
     shared.audit.flush();
+    // Dropping the socket removes its file.
+    #[cfg(unix)]
+    drop(socket);
     result
+}
+
+/// Ctrl-C, or SIGTERM (what systemd and Docker send) on Unix systems.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
