@@ -576,7 +576,7 @@ tenant-guard/
 │   ├── docker/Dockerfile          # release build on distroless Debian, nonroot, HEALTHCHECK
 │   ├── systemd/tenant-guard.service  # hardened unit; reload = `tenant-guard reload`
 │   ├── systemd/tenant-guard.sysusers
-│   ├── helm/tenant-guard/
+│   ├── helm/tenant-guard/        # standalone (Deployment, Service, PDB) or sidecar (config and secrets, snippet in NOTES)
 │   ├── packaging/                # nfpm.yaml, install scripts, build.sh (static musl binary, .deb, .rpm)
 │   ├── prometheus/alerts.yml
 │   └── grafana/tenant-guard.json

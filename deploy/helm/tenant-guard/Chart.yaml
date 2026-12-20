@@ -1,0 +1,13 @@
+apiVersion: v2
+name: tenant-guard
+description: >-
+  A MySQL/MariaDB proxy that enforces tenant isolation, as a standalone
+  service or as a sidecar in the application's pods.
+type: application
+version: 0.0.1
+appVersion: "0.0.1"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/seonudoiba/tenant-guard
+sources:
+  - https://github.com/seonudoiba/tenant-guard
+keywords: [mysql, mariadb, proxy, multi-tenant, security]

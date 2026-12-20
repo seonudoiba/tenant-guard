@@ -67,8 +67,9 @@ chmod +x tenant-guard-<version>-linux-x86_64
 # From source
 cargo install tenant-guard
 
-# Kubernetes, as a sidecar or a standalone service
-helm install tenant-guard ./deploy/helm/tenant-guard
+# Kubernetes, as a standalone service or a sidecar (see "On Kubernetes" below)
+helm install tenant-guard ./deploy/helm/tenant-guard \
+  --set secrets.existingSecret=tenant-guard-secrets --set-file config=tenant-guard.toml
 ```
 
 ---
@@ -295,6 +296,20 @@ cleanly. Any command that takes `-c` also reads the config path from
 `TENANT_GUARD_CONFIG`, which the image sets. Pass `--build-arg CARGO_BUILD_JOBS=2`
 if the build runs out of memory.
 
+**On Kubernetes**, use the Helm chart in
+[`deploy/helm/tenant-guard`](deploy/helm/tenant-guard/README.md). It runs the
+image in one of two ways:
+- **Standalone** (the default): two replicas behind a Service. The chart also
+  adds a PodDisruptionBudget.
+- **Sidecar**: the chart holds only the config and secrets, and its notes print
+  the container to add to your application's pod. The container is a native
+  sidecar that listens on `127.0.0.1`.
+
+`config` is your `tenant-guard.toml`. The files it names go in a Secret mounted
+at `/etc/tenant-guard/secrets/`. A `helm upgrade` that changes the config
+replaces the pods one at a time. Set `rollOnConfigChange=false` to keep the pods
+and run `kubectl exec <pod> -- tenant-guard reload` instead.
+
 ### 4. Change two things in your app
 
 Point the database port at `3307` instead of `3306`. Then, after connecting, tell
@@ -513,6 +528,9 @@ The packaging has its own tests:
 - `tests/e2e/packages.sh` runs the static binary on an image with no C library.
   It then installs, configures, upgrades and removes the `.deb` on Debian 13 and
   the `.rpm` on Rocky Linux 9.
+- `tests/e2e/helm.sh` lints the Helm chart, then installs it in k3s, in Docker,
+  in both modes. It checks logins and isolation through it, metrics, reload, and
+  upgrades with and without a restart.
 
 Two generated-input tests look for what hand-written cases miss:
 

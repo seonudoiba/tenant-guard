@@ -1,0 +1,140 @@
+# Values for the tenant-guard chart. See README.md in this folder.
+
+# standalone: a Deployment and a Service; applications connect to the Service.
+# sidecar:    only the config and secrets; NOTES prints the container to add to
+#             the application's own pod, where it listens on 127.0.0.1.
+mode: standalone
+
+image:
+  # No public image is published yet: build deploy/docker/Dockerfile and push it
+  # to a registry the cluster can pull from.
+  repository: tenant-guard
+  tag: ""                        # default: the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The ports in the container. The default config listens on them, through the
+# listenAddr and adminAddr helpers; a config of your own must use the same ports.
+ports:
+  mysql: 3307
+  admin: 9307
+
+# Address the proxy listens on in the container. Empty: 0.0.0.0 in standalone
+# mode, 127.0.0.1 in sidecar mode.
+listenHost: ""
+
+# tenant-guard.toml, rendered with Helm's tpl, so it may use
+# {{ include "tenant-guard.listenAddr" . }}, {{ include "tenant-guard.adminAddr" . }}
+# and {{ .Values... }}. Replace it with your own (helm install --set-file
+# config=tenant-guard.toml). Secrets are files in /etc/tenant-guard/secrets.
+# A reload (kubectl exec ... -- tenant-guard reload) applies what a reload applies
+# outside Kubernetes; see rollOnConfigChange for helm upgrade.
+config: |
+  [listen]
+  addr = "{{ include "tenant-guard.listenAddr" . }}"
+  admin_addr = "{{ include "tenant-guard.adminAddr" . }}"
+
+  [backend]
+  addr = "mysql:3306"
+  user = "tenant_guard"
+  password_file = "/etc/tenant-guard/secrets/backend.pass"
+  database = "app"
+
+  [backend.tls]
+  mode = "preferred"
+
+  # `tenant-guard hash-password` prints these lines.
+  [[frontend.users]]
+  name = "app"
+  caching_sha2_hash = "$A$005$replace-me-with-hash-password-output-0000000000000000000000000000"
+
+  [token]
+  secret_file = "/etc/tenant-guard/secrets/token.key"
+  platform_secret_file = "/etc/tenant-guard/secrets/platform.key"
+
+  [policy]
+  mode = "observe"
+
+  [audit]
+  path = "-"
+
+  [tenancy]
+  default_column = "tenant_id"
+  id_type = "int"
+  databases = ["app"]
+
+  [tables]
+  tenant = []
+  global = []
+
+# Use a ConfigMap you manage instead of `config`; it must have a key
+# tenant-guard.toml.
+existingConfigMap: ""
+
+# Files mounted read-only in /etc/tenant-guard/secrets: the backend password,
+# the token keys (at least 32 bytes each), TLS keys. Either name a Secret you
+# manage, or give the files here (the chart then creates a Secret; values end up
+# in the Helm release, so prefer existingSecret outside of tests).
+secrets:
+  existingSecret: ""
+  files: {}
+  #  backend.pass: "..."
+  #  token.key: "..."
+  #  platform.key: "..."
+
+# On helm upgrade, restart the pods (one at a time) when the config or the
+# chart-made Secret changed. With false, the pods see the new files after the
+# kubelet syncs them (up to about a minute) and a reload applies them:
+#   kubectl exec deploy/<name> -- tenant-guard reload
+rollOnConfigChange: true
+
+# Standalone mode. At least two replicas behind the Service, so a restart or a
+# node drain does not cut every application off.
+replicaCount: 2
+
+service:
+  type: ClusterIP
+  port: 3307
+  nodePort: null                 # for type NodePort
+  annotations: {}
+
+# The admin endpoint (/healthz, /metrics, POST /reload) listens on 127.0.0.1
+# unless metrics are enabled; it then listens on all addresses and the Service
+# gets a metrics port. Anything that reaches it can trigger a reload: restrict it
+# with a NetworkPolicy.
+metrics:
+  enabled: false
+  serviceMonitor:
+    enabled: false               # needs the Prometheus Operator CRDs
+    interval: 30s
+    labels: {}
+
+podDisruptionBudget:
+  enabled: true                  # only with more than one replica
+  maxUnavailable: 1
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+terminationGracePeriodSeconds: 30
+
+# Extra environment variables for the proxy container, e.g. for password_env.
+env: []

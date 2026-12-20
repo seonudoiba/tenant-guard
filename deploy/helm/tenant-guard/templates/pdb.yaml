@@ -1,0 +1,13 @@
+{{- if and (eq .Values.mode "standalone") .Values.podDisruptionBudget.enabled (gt (int .Values.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "tenant-guard.fullname" . }}
+  labels:
+    {{- include "tenant-guard.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "tenant-guard.selectorLabels" . | nindent 6 }}
+{{- end }}

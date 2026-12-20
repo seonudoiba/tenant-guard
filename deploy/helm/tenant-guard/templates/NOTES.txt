@@ -1,0 +1,35 @@
+{{- $name := include "tenant-guard.fullname" . -}}
+{{- if eq .Values.mode "standalone" }}
+tenant-guard runs as {{ .Values.replicaCount }} replica(s) behind the Service {{ $name }}.
+
+Applications connect to:
+  {{ $name }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+
+Check the config, and reload it after a change (see rollOnConfigChange):
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- tenant-guard check-config
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- tenant-guard reload
+
+Sign a token (for tests and jobs):
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- tenant-guard token sign --tenant 42
+{{- else }}
+Sidecar mode: this release holds the config (ConfigMap {{ include "tenant-guard.configMapName" . }})
+and the secrets (Secret {{ include "tenant-guard.secretName" . }}). Add the proxy to the pod
+template of your application, in the same namespace ({{ .Release.Namespace }}). As a native
+sidecar (an init container that keeps running), it starts and is ready before the
+application starts, and stops after it. The application connects to
+{{ include "tenant-guard.listenAddr" . }}.
+
+# --- tenant-guard sidecar: under spec.template.spec ---
+initContainers:
+  - restartPolicy: Always
+    {{- include "tenant-guard.container" . | nindent 4 }}
+volumes:
+  {{- include "tenant-guard.volumes" . | nindent 2 }}
+# --- end of the tenant-guard sidecar ---
+
+Restart the application's pods after changing the config, or reload in each pod:
+  kubectl -n {{ .Release.Namespace }} exec <pod> -c tenant-guard -- tenant-guard reload
+{{- end }}
+
+The database must accept the application's traffic only from the proxy (network
+rules or GRANT ... @'<proxy address>'), or the isolation can be bypassed.

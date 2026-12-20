@@ -1,0 +1,6 @@
+# Values for `helm lint` and `helm template` in tests: test-only placeholders.
+secrets:
+  files:
+    backend.pass: test-only
+    token.key: test-only-token-key-0000000000000000000000
+    platform.key: test-only-platform-key-000000000000000000

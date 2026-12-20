@@ -1,0 +1,12 @@
+{{- include "tenant-guard.validate" . }}
+{{- if not .Values.existingConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tenant-guard.fullname" . }}
+  labels:
+    {{- include "tenant-guard.labels" . | nindent 4 }}
+data:
+  tenant-guard.toml: |
+    {{- tpl .Values.config . | nindent 4 }}
+{{- end }}
