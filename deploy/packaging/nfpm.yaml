@@ -1,0 +1,77 @@
+# nfpm config for the .deb and .rpm packages; deploy/packaging/build.sh runs it.
+# VERSION and ARCH (nfpm's names: amd64, arm64) come from the environment; the
+# binary is staged at target/dist/package/tenant-guard.
+name: tenant-guard
+version: ${VERSION}
+release: 1
+arch: ${ARCH}
+platform: linux
+section: database
+priority: optional
+maintainer: tenant-guard maintainers <tenant-guard@users.noreply.github.com>
+vendor: tenant-guard
+homepage: https://github.com/seonudoiba/tenant-guard
+license: Apache-2.0 OR MIT
+description: |-
+  Tenant-isolation proxy for MySQL and MariaDB.
+  tenant-guard sits between a multi-tenant application and its database and
+  rewrites or refuses each statement so that a session reads and writes only
+  its own tenant's rows. The package installs a systemd service (not enabled):
+  edit /etc/tenant-guard/tenant-guard.toml, then
+  systemctl enable --now tenant-guard.
+
+contents:
+  - src: target/dist/package/tenant-guard
+    dst: /usr/bin/tenant-guard
+    file_info:
+      mode: 0755
+  - src: deploy/systemd/tenant-guard.service
+    dst: /usr/lib/systemd/system/tenant-guard.service
+    file_info:
+      mode: 0644
+  - src: deploy/systemd/tenant-guard.sysusers
+    dst: /usr/lib/sysusers.d/tenant-guard.conf
+    file_info:
+      mode: 0644
+  # The config, kept on upgrade and removal once edited (a conffile / %config(noreplace)).
+  - src: tenant-guard.example.toml
+    dst: /etc/tenant-guard/tenant-guard.toml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+      group: tenant-guard
+  - dst: /etc/tenant-guard
+    type: dir
+    file_info:
+      mode: 0750
+      group: tenant-guard
+  - dst: /etc/tenant-guard/secrets
+    type: dir
+    file_info:
+      mode: 0750
+      group: tenant-guard
+  - src: README.md
+    dst: /usr/share/doc/tenant-guard/README.md
+    file_info:
+      mode: 0644
+  - src: tenant-guard.example.toml
+    dst: /usr/share/doc/tenant-guard/tenant-guard.example.toml
+    file_info:
+      mode: 0644
+
+scripts:
+  preinstall: deploy/packaging/scripts/preinstall.sh
+  postinstall: deploy/packaging/scripts/postinstall.sh
+  preremove: deploy/packaging/scripts/preremove.sh
+  postremove: deploy/packaging/scripts/postremove.sh
+
+overrides:
+  deb:
+    recommends: []
+  rpm:
+    recommends: []
+rpm:
+  group: Applications/Databases
+  compression: zstd
+deb:
+  compression: zstd

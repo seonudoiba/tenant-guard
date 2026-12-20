@@ -23,14 +23,7 @@ WORK="$(mktemp -d)"
 export MSYS_NO_PATHCONV=1
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "no image $IMAGE: run tests/e2e/docker.sh first" >&2; exit 2; }
 
-# systemd, the mariadb client (for the socket checks) and nothing else.
-docker build -q -t tg-test-systemd - >/dev/null <<'DOCKERFILE' || exit 1
-FROM debian:trixie
-RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      systemd systemd-sysv mariadb-client ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*
-STOPSIGNAL SIGRTMIN+3
-CMD ["/sbin/init"]
-DOCKERFILE
+docker build -q -t tg-test-systemd -f "$(winpath "$HERE/systemd-debian.Dockerfile")" "$(winpath "$HERE")" >/dev/null || exit 1
 
 echo "backend: $TG_BACKEND ($DB_CONTAINER)"
 start_db

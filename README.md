@@ -57,13 +57,12 @@ Pick one:
 docker build -f deploy/docker/Dockerfile -t tenant-guard .
 docker run -d -p 3307:3307 -v /etc/tenant-guard:/etc/tenant-guard:ro tenant-guard
 
-# Debian/Ubuntu or RHEL (includes a systemd service)
-sudo apt install ./tenant-guard_<version>_amd64.deb
-sudo dnf install ./tenant-guard-<version>.x86_64.rpm
+# Debian/Ubuntu or RHEL/Rocky/Fedora (includes the systemd service; see "Packages" below)
+sudo apt install ./tenant-guard_<version>-1_amd64.deb
+sudo dnf install ./tenant-guard-<version>-1.x86_64.rpm
 
-# Single static binary (Linux x86_64 / aarch64)
-curl -LO https://github.com/<org>/tenant-guard/releases/latest/download/tenant-guard-linux-x86_64
-chmod +x tenant-guard-linux-x86_64
+# Single static binary (Linux x86_64; no dependencies, any distribution)
+chmod +x tenant-guard-<version>-linux-x86_64
 
 # From source
 cargo install tenant-guard
@@ -230,7 +229,24 @@ need a restart; a reload says so if they changed. Sessions stay bound to the
 tenant they had, and a login removed from the config keeps its open connections,
 as in MySQL.
 
-**Under systemd**, use [`deploy/systemd/tenant-guard.service`](deploy/systemd/tenant-guard.service):
+**Packages.** `deploy/packaging/build.sh` builds, in Docker, a static binary
+(musl, so it needs no C library) and, with [nfpm](https://nfpm.goreleaser.com),
+a `.deb` and an `.rpm` around it, all in `target/dist/` with `SHA256SUMS`. A
+package:
+- creates the `tenant-guard` system user;
+- installs the binary in `/usr/bin` and the systemd unit;
+- puts the example config at `/etc/tenant-guard/tenant-guard.toml`, readable
+  only by root and the `tenant-guard` group, with an empty `secrets/` folder
+  beside it.
+
+It does not enable the service: edit the config first, then
+`sudo systemctl enable --now tenant-guard`. An upgrade restarts a running
+service and keeps the edited config. Removing the package stops the service and
+keeps the config, the secrets and the user. `apt purge` also removes the config
+file; `dnf remove` saves an edited one as `tenant-guard.toml.rpmsave`.
+
+**Under systemd without a package**, install the same files by hand, from
+[`deploy/systemd/`](deploy/systemd/tenant-guard.service):
 
 ```bash
 sudo install -m 755 tenant-guard /usr/bin/tenant-guard
@@ -489,10 +505,14 @@ tests in Docker (from any system), and `tests/e2e/socket.sh` runs that build
 inside the database container, with the `mysql` and `mariadb` clients
 connecting over the socket.
 
-The packaging has its own tests. `tests/e2e/docker.sh` builds the image and runs
-it against the test database. `tests/e2e/systemd.sh` installs the unit under a
-real systemd in a Debian container and checks start, reload, restart after a
-crash, the socket's group access and stop.
+The packaging has its own tests:
+- `tests/e2e/docker.sh` builds the image and runs it against the test database.
+- `tests/e2e/systemd.sh` installs the unit under a real systemd in a Debian
+  container and checks start, reload, restart after a crash, the socket's group
+  access and stop.
+- `tests/e2e/packages.sh` runs the static binary on an image with no C library.
+  It then installs, configures, upgrades and removes the `.deb` on Debian 13 and
+  the `.rpm` on Rocky Linux 9.
 
 Two generated-input tests look for what hand-written cases miss:
 

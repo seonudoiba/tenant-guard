@@ -577,7 +577,7 @@ tenant-guard/
 │   ├── systemd/tenant-guard.service  # hardened unit; reload = `tenant-guard reload`
 │   ├── systemd/tenant-guard.sysusers
 │   ├── helm/tenant-guard/
-│   ├── packaging/                # nfpm config for .deb / .rpm
+│   ├── packaging/                # nfpm.yaml, install scripts, build.sh (static musl binary, .deb, .rpm)
 │   ├── prometheus/alerts.yml
 │   └── grafana/tenant-guard.json
 │
