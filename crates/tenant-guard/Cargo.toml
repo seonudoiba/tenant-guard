@@ -8,13 +8,13 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tg-observe = { version = "0.0.1", path = "../tg-observe" }
 tg-policy = { version = "0.0.1", path = "../tg-policy" }
 tg-protocol = { version = "0.0.1", path = "../tg-protocol" }
 tg-proxy = { version = "0.0.1", path = "../tg-proxy" }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "net"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

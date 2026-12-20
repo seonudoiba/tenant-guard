@@ -1,0 +1,67 @@
+# systemd unit for tenant-guard. Install as /etc/systemd/system/tenant-guard.service
+# (packages put it in /usr/lib/systemd/system), with the binary at
+# /usr/bin/tenant-guard and the config at /etc/tenant-guard/tenant-guard.toml,
+# readable by the tenant-guard group:
+#   sudo systemd-sysusers tenant-guard.sysusers   (or: useradd --system tenant-guard)
+#   sudo chown -R root:tenant-guard /etc/tenant-guard && sudo chmod -R g+rX,o-rwx /etc/tenant-guard
+#   sudo systemctl daemon-reload && sudo systemctl enable --now tenant-guard
+# `systemctl reload` re-reads the config (and fails if the new one is refused).
+# A Unix socket belongs in /run/tenant-guard (socket = "/run/tenant-guard/mysqld.sock");
+# add the application's user to the tenant-guard group to let it connect.
+# An audit log file belongs in /var/log/tenant-guard; with path = "-" it goes to the journal.
+
+[Unit]
+Description=tenant-guard, a tenant-isolation proxy for MySQL and MariaDB
+Documentation=https://github.com/seonudoiba/tenant-guard
+Wants=network-online.target
+After=network-online.target mysql.service mariadb.service
+
+[Service]
+Type=exec
+User=tenant-guard
+Group=tenant-guard
+Environment=TENANT_GUARD_CONFIG=/etc/tenant-guard/tenant-guard.toml
+ExecStartPre=/usr/bin/tenant-guard check-config
+ExecStart=/usr/bin/tenant-guard run
+ExecReload=/usr/bin/tenant-guard reload
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+RuntimeDirectory=tenant-guard
+RuntimeDirectoryMode=0750
+LogsDirectory=tenant-guard
+LogsDirectoryMode=0750
+UMask=0027
+
+# Hardening: the proxy needs the network, its config, and the two directories above.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

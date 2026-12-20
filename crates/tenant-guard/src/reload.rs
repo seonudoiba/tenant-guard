@@ -132,31 +132,6 @@ impl Reloader {
 /// `tenant-guard reload`: asks a running proxy to reload, through its admin
 /// endpoint.
 pub async fn request(cfg: &Config) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let addr = local_addr(&cfg.listen.admin_addr);
-    let mut s = tokio::net::TcpStream::connect(&addr)
-        .await
-        .with_context(|| format!("connecting to the admin endpoint at {addr}; is the proxy running?"))?;
-    s.write_all(b"POST /reload HTTP/1.0\r\nContent-Length: 0\r\n\r\n").await?;
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).await?;
-    let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
-    let ok = head.starts_with("HTTP/1.1 200");
-    let body = body.trim_end();
-    if !ok {
-        bail!("{}", if body.is_empty() { head } else { body });
-    }
-    println!("{body}");
+    println!("{}", crate::admin::call(&cfg.listen.admin_addr, "POST", "/reload").await?);
     Ok(())
-}
-
-/// An address to reach a listener bound to `addr` from this host.
-fn local_addr(addr: &str) -> String {
-    if let Some(port) = addr.strip_prefix("0.0.0.0:") {
-        format!("127.0.0.1:{port}")
-    } else if let Some(port) = addr.strip_prefix("[::]:") {
-        format!("[::1]:{port}")
-    } else {
-        addr.to_owned()
-    }
 }

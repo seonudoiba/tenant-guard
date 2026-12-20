@@ -1,5 +1,6 @@
 //! Admin endpoint over plain HTTP/1.1: `GET /healthz`, `GET /metrics`, and
-//! `POST /reload` (re-read the config file; see reload.rs).
+//! `POST /reload` (re-read the config file; see reload.rs). Also the client
+//! side, for `tenant-guard reload` and `tenant-guard health`.
 
 use std::sync::Arc;
 
@@ -42,5 +43,37 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>, reloader: Arc<Rel
             );
             let _ = stream.write_all(resp.as_bytes()).await;
         });
+    }
+}
+
+/// Sends one request to a running proxy's admin endpoint (bound to `addr`) and
+/// returns the body of a 200 reply; any other reply is an error with its body.
+pub async fn call(addr: &str, method: &str, path: &str) -> anyhow::Result<String> {
+    use anyhow::{Context as _, bail};
+    let addr = local_addr(addr);
+    let mut s = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out"))
+        .and_then(|r| r.map_err(Into::into))
+        .with_context(|| format!("connecting to the admin endpoint at {addr}; is the proxy running?"))?;
+    s.write_all(format!("{method} {path} HTTP/1.0\r\nContent-Length: 0\r\n\r\n").as_bytes()).await?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).await?;
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let body = body.trim_end();
+    if !head.starts_with("HTTP/1.1 200") {
+        bail!("{}", if body.is_empty() { head } else { body });
+    }
+    Ok(body.to_owned())
+}
+
+/// An address to reach a listener bound to `addr` from this host.
+fn local_addr(addr: &str) -> String {
+    if let Some(port) = addr.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = addr.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else {
+        addr.to_owned()
     }
 }

@@ -573,8 +573,9 @@ tenant-guard/
 │   └── express/
 │
 ├── deploy/
-│   ├── docker/Dockerfile
-│   ├── systemd/tenant-guard.service
+│   ├── docker/Dockerfile          # release build on distroless Debian, nonroot, HEALTHCHECK
+│   ├── systemd/tenant-guard.service  # hardened unit; reload = `tenant-guard reload`
+│   ├── systemd/tenant-guard.sysusers
 │   ├── helm/tenant-guard/
 │   ├── packaging/                # nfpm config for .deb / .rpm
 │   ├── prometheus/alerts.yml

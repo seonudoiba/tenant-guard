@@ -1,0 +1,6 @@
+# Only the sources reach the image build.
+target
+.git
+secrets
+tenant-guard.toml
+**/*.rs.bk

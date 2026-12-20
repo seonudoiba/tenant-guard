@@ -24,7 +24,7 @@ use crate::config::Config;
 #[command(name = "tenant-guard", version, about = "Row-level tenant isolation proxy for MySQL")]
 struct Cli {
     /// Path to tenant-guard.toml
-    #[arg(short, long, global = true, default_value = "tenant-guard.toml")]
+    #[arg(short, long, global = true, env = "TENANT_GUARD_CONFIG", default_value = "tenant-guard.toml")]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -39,6 +39,9 @@ enum Command {
     /// Ask the running proxy to reload its configuration (through the admin
     /// endpoint; SIGHUP does the same on Unix).
     Reload,
+    /// Check that the running proxy answers on its admin endpoint (GET
+    /// /healthz); exits non-zero if not. For container health checks.
+    Health,
     /// Signed tenant tokens.
     Token {
         #[command(subcommand)]
@@ -145,6 +148,8 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_writer(std::io::stderr)
+        // Colours only on a terminal, not in the journal or `docker logs`.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
 
     let cli = Cli::parse();
@@ -201,6 +206,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Run => run(cfg, &cli.config, &base).await,
         Command::Reload => reload::request(&cfg).await,
+        Command::Health => {
+            println!("{}", admin::call(&cfg.listen.admin_addr, "GET", "/healthz").await?);
+            Ok(())
+        }
         Command::Registry { .. } | Command::HashPassword { .. } => unreachable!("handled above"),
     }
 }

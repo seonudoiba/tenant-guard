@@ -1,0 +1,3 @@
+# sysusers.d entry for the tenant-guard system user and group
+# (install as /usr/lib/sysusers.d/tenant-guard.conf).
+u tenant-guard - "tenant-guard proxy" - -

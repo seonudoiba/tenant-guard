@@ -53,8 +53,9 @@ application ──▶ tenant-guard :3307 ──▶ MySQL / MariaDB :3306
 Pick one:
 
 ```bash
-# Docker
-docker run -p 3307:3307 -v ./tenant-guard.toml:/etc/tenant-guard.toml ghcr.io/<org>/tenant-guard
+# Docker (see "Running in Docker" below)
+docker build -f deploy/docker/Dockerfile -t tenant-guard .
+docker run -d -p 3307:3307 -v /etc/tenant-guard:/etc/tenant-guard:ro tenant-guard
 
 # Debian/Ubuntu or RHEL (includes a systemd service)
 sudo apt install ./tenant-guard_<version>_amd64.deb
@@ -228,6 +229,55 @@ addresses, the backend, `[audit]`, `[limits]`, `tenancy.id_type` and the RSA key
 need a restart; a reload says so if they changed. Sessions stay bound to the
 tenant they had, and a login removed from the config keeps its open connections,
 as in MySQL.
+
+**Under systemd**, use [`deploy/systemd/tenant-guard.service`](deploy/systemd/tenant-guard.service):
+
+```bash
+sudo install -m 755 tenant-guard /usr/bin/tenant-guard
+sudo install -m 644 deploy/systemd/tenant-guard.sysusers /usr/lib/sysusers.d/tenant-guard.conf
+sudo systemd-sysusers                       # creates the tenant-guard user and group
+sudo install -m 644 deploy/systemd/tenant-guard.service /etc/systemd/system/
+sudo chown -R root:tenant-guard /etc/tenant-guard && sudo chmod -R u=rwX,g=rX,o= /etc/tenant-guard
+sudo systemctl daemon-reload && sudo systemctl enable --now tenant-guard
+```
+
+The service runs as the `tenant-guard` user with no capabilities and a read-only
+view of the system. It runs `check-config` before each start, restarts after a
+crash, and stops on SIGTERM. `systemctl reload` runs `tenant-guard reload`, so it
+fails, and says why, when the new config is refused. A Unix socket goes in
+`/run/tenant-guard/` (`socket = "/run/tenant-guard/mysqld.sock"`): add the
+application's user to the `tenant-guard` group so it can connect. Audit lines
+written to `-` go to the journal (`journalctl -u tenant-guard`); an audit file
+belongs in `/var/log/tenant-guard/`, the only other directory the service can
+write to.
+
+**Running in Docker.** The image ([`deploy/docker/Dockerfile`](deploy/docker/Dockerfile))
+is a release build on distroless Debian: no shell, running as `nonroot`
+(uid 65532). It reads `/etc/tenant-guard/tenant-guard.toml`, so mount the
+directory holding the config and its secrets there, read-only. Inside a
+container, listen on `0.0.0.0`:
+
+```toml
+[listen]
+addr = "0.0.0.0:3307"
+admin_addr = "0.0.0.0:9307"   # publish it only to the host: -p 127.0.0.1:9307:9307
+
+[audit]
+path = "-"                    # to docker logs
+```
+
+```bash
+docker run -d --name tenant-guard -p 3307:3307 -p 127.0.0.1:9307:9307 \
+  -v /etc/tenant-guard:/etc/tenant-guard:ro tenant-guard
+docker exec tenant-guard tenant-guard reload       # or: docker kill -s HUP tenant-guard
+docker exec tenant-guard tenant-guard token sign --tenant 42
+```
+
+The image's health check runs `tenant-guard health`, which asks the admin
+endpoint for `/healthz`. `docker stop` sends SIGTERM, and the proxy shuts down
+cleanly. Any command that takes `-c` also reads the config path from
+`TENANT_GUARD_CONFIG`, which the image sets. Pass `--build-arg CARGO_BUILD_JOBS=2`
+if the build runs out of memory.
 
 ### 4. Change two things in your app
 
@@ -438,6 +488,11 @@ The Unix socket listener is tested on Linux: `tests/e2e/linux.sh` builds and
 tests in Docker (from any system), and `tests/e2e/socket.sh` runs that build
 inside the database container, with the `mysql` and `mariadb` clients
 connecting over the socket.
+
+The packaging has its own tests. `tests/e2e/docker.sh` builds the image and runs
+it against the test database. `tests/e2e/systemd.sh` installs the unit under a
+real systemd in a Debian container and checks start, reload, restart after a
+crash, the socket's group access and stop.
 
 Two generated-input tests look for what hand-written cases miss:
 
