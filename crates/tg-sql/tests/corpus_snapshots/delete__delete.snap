@@ -1,0 +1,41 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+DELETE FROM orders WHERE id = 17
+  => REWRITE DELETE FROM orders WHERE (id = 17) AND orders.tenant_id = 42
+
+DELETE FROM orders WHERE status = 'void' ORDER BY created_at LIMIT 100
+  => REWRITE DELETE FROM orders WHERE (status = 'void') AND orders.tenant_id = 42 ORDER BY created_at LIMIT 100
+
+DELETE FROM orders WHERE id = ?
+  => REWRITE DELETE FROM orders WHERE (id = ?) AND orders.tenant_id = 42
+
+DELETE o FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.blocked = 1
+  => REWRITE DELETE o FROM orders o JOIN customers c ON c.id = o.customer_id WHERE (c.blocked = 1) AND o.tenant_id = 42 AND c.tenant_id = 42
+
+DELETE o, l FROM orders o JOIN order_lines l ON l.order_id = o.id WHERE o.status = 'void'
+  => REWRITE DELETE o, l FROM orders o JOIN order_lines l ON l.order_id = o.id WHERE (o.status = 'void') AND o.tenant_id = 42 AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = l.order_id) AND __tg_p1.tenant_id = 42)
+
+DELETE FROM orders USING orders JOIN customers ON customers.id = orders.customer_id WHERE customers.blocked = 1
+  => REWRITE DELETE FROM orders USING orders JOIN customers ON customers.id = orders.customer_id WHERE (customers.blocked = 1) AND orders.tenant_id = 42 AND customers.tenant_id = 42
+
+DELETE FROM order_lines WHERE qty = 0
+  => REWRITE DELETE FROM order_lines WHERE (qty = 0) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)
+
+DELETE FROM orders WHERE customer_id IN (SELECT id FROM customers WHERE blocked = 1)
+  => REWRITE DELETE FROM orders WHERE (customer_id IN (SELECT id FROM customers WHERE (blocked = 1) AND customers.tenant_id = 42)) AND orders.tenant_id = 42
+
+DELETE FROM sessions WHERE last_activity < 1766400000
+  => PASS
+
+DELETE FROM cache WHERE expiration < 1766400000
+  => PASS
+
+DELETE FROM tenants WHERE id = 42
+  => REFUSE root_insert_delete: `tenants`
+
+DELETE FROM countries
+  => REFUSE global_write: `countries`
+
+TRUNCATE TABLE orders
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session

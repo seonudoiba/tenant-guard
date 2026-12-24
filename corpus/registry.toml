@@ -1,0 +1,41 @@
+# The schema every corpus statement is written against: a small multi-tenant
+# shop with the table kinds of a real app. Statements in corpus/ use these names
+# (rename tables from your own app to the closest kind when you contribute).
+#
+#   tenants          root: the tenant's own row (id)
+#   users, customers, products, orders, invoices, payments, audit_events
+#                    tenant tables, filtered on tenant_id
+#   order_lines      derived: tenant through orders (order_id -> orders.id)
+#   line_refunds     derived twice: through order_lines (line_id -> order_lines.id)
+#   countries, currencies, plans, migrations, django_migrations, schema_migrations
+#                    global: read-only, no filter
+#   sessions, jobs, failed_jobs, cache, django_session
+#                    shared: read and write, no filter
+#   platform_users   deny
+
+[tenancy]
+default_column = "tenant_id"
+databases = ["app"]
+
+[tables]
+tenant = ["users", "customers", "products", "orders", "invoices", "payments", "audit_events"]
+global = ["countries", "currencies", "plans", "migrations", "django_migrations", "schema_migrations"]
+shared = ["sessions", "jobs", "failed_jobs", "cache", "django_session"]
+deny = ["platform_users"]
+
+[tables.root]
+table = "tenants"
+key = "id"
+protected_columns = ["plan_id", "status"]
+
+[[tables.derived]]
+table = "order_lines"
+parent = "orders"
+foreign_key = "order_id"
+parent_key = "id"
+
+[[tables.derived]]
+table = "line_refunds"
+parent = "order_lines"
+foreign_key = "line_id"
+parent_key = "id"

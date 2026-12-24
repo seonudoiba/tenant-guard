@@ -1,0 +1,35 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+SELECT COUNT(*) FROM orders
+  => REWRITE SELECT COUNT(*) FROM orders WHERE orders.tenant_id = 42
+
+SELECT COUNT(DISTINCT customer_id) FROM orders
+  => REWRITE SELECT COUNT(DISTINCT customer_id) FROM orders WHERE orders.tenant_id = 42
+
+SELECT status, COUNT(*), SUM(total), AVG(total), MIN(total), MAX(total) FROM orders GROUP BY status
+  => REWRITE SELECT status, COUNT(*), SUM(total), AVG(total), MIN(total), MAX(total) FROM orders WHERE orders.tenant_id = 42 GROUP BY status
+
+SELECT customer_id, SUM(total) AS spent FROM orders GROUP BY customer_id HAVING SUM(total) > 1000 ORDER BY spent DESC
+  => REWRITE SELECT customer_id, SUM(total) AS spent FROM orders WHERE orders.tenant_id = 42 GROUP BY customer_id HAVING SUM(total) > 1000 ORDER BY spent DESC
+
+SELECT DATE(created_at) AS d, COUNT(*) FROM orders GROUP BY DATE(created_at) WITH ROLLUP
+  => REWRITE SELECT DATE(created_at) AS d, COUNT(*) FROM orders WHERE orders.tenant_id = 42 GROUP BY DATE(created_at) WITH ROLLUP
+
+SELECT YEAR(created_at), MONTH(created_at), SUM(total) FROM orders GROUP BY 1, 2 ORDER BY 1, 2
+  => REWRITE SELECT YEAR(created_at), MONTH(created_at), SUM(total) FROM orders WHERE orders.tenant_id = 42 GROUP BY 1, 2 ORDER BY 1, 2
+
+SELECT customer_id, GROUP_CONCAT(id ORDER BY id SEPARATOR ',') FROM orders GROUP BY customer_id
+  => REWRITE SELECT customer_id, GROUP_CONCAT(id ORDER BY id SEPARATOR ',') FROM orders WHERE orders.tenant_id = 42 GROUP BY customer_id
+
+SELECT JSON_ARRAYAGG(id), JSON_OBJECTAGG(id, total) FROM orders
+  => REWRITE SELECT JSON_ARRAYAGG(id), JSON_OBJECTAGG(id, total) FROM orders WHERE orders.tenant_id = 42
+
+SELECT c.country, COUNT(o.id) FROM customers c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.country
+  => REWRITE SELECT c.country, COUNT(o.id) FROM customers c LEFT JOIN orders o ON (o.customer_id = c.id) AND o.tenant_id = 42 WHERE c.tenant_id = 42 GROUP BY c.country
+
+SELECT COUNT(*) FROM order_lines
+  => REWRITE SELECT COUNT(*) FROM order_lines WHERE EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)
+
+SELECT SUM(qty) FROM order_lines l JOIN orders o ON o.id = l.order_id WHERE o.status = 'paid'
+  => REWRITE SELECT SUM(qty) FROM order_lines l JOIN orders o ON o.id = l.order_id WHERE (o.status = 'paid') AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = l.order_id) AND __tg_p1.tenant_id = 42) AND o.tenant_id = 42

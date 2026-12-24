@@ -1,0 +1,47 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.tenant_id,o1_0.total from orders o1_0 where o1_0.id=?
+  => REWRITE SELECT o1_0.id, o1_0.customer_id, o1_0.status, o1_0.tenant_id, o1_0.total FROM orders o1_0 WHERE (o1_0.id = ?) AND o1_0.tenant_id = 42
+
+select o1_0.id from orders o1_0 join customers c1_0 on c1_0.id=o1_0.customer_id where c1_0.vip=? order by o1_0.id limit ?,?
+  => REWRITE SELECT o1_0.id FROM orders o1_0 JOIN customers c1_0 ON c1_0.id = o1_0.customer_id WHERE (c1_0.vip = ?) AND o1_0.tenant_id = 42 AND c1_0.tenant_id = 42 ORDER BY o1_0.id LIMIT ?, ?
+
+select count(*) from orders o1_0 where o1_0.status=?
+  => REWRITE SELECT count(*) FROM orders o1_0 WHERE (o1_0.status = ?) AND o1_0.tenant_id = 42
+
+select o1_0.id,o1_0.total from orders o1_0 where o1_0.id=? for update
+  => REWRITE SELECT o1_0.id, o1_0.total FROM orders o1_0 WHERE (o1_0.id = ?) AND o1_0.tenant_id = 42 FOR UPDATE
+
+select l1_0.order_id,l1_0.id,l1_0.qty from order_lines l1_0 where l1_0.order_id=?
+  => REWRITE SELECT l1_0.order_id, l1_0.id, l1_0.qty FROM order_lines l1_0 WHERE (l1_0.order_id = ?) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = l1_0.order_id) AND __tg_p1.tenant_id = 42)
+
+select c1_0.id,c1_0.name from customers c1_0 where c1_0.id in (?,?,?)
+  => REWRITE SELECT c1_0.id, c1_0.name FROM customers c1_0 WHERE (c1_0.id IN (?, ?, ?)) AND c1_0.tenant_id = 42
+
+insert into orders (customer_id,status,tenant_id,total) values (?,?,?,?)
+  => REWRITE INSERT INTO orders (customer_id, status, tenant_id, total) VALUES (?, ?, ?, ?)  -- check params [2]
+
+insert into orders (customer_id,status,total) values (?,?,?)
+  => REWRITE INSERT INTO orders (customer_id, status, total, tenant_id) VALUES (?, ?, ?, 42)
+
+update orders set customer_id=?,status=?,total=? where id=?
+  => REWRITE UPDATE orders SET customer_id = ?, status = ?, total = ? WHERE (id = ?) AND orders.tenant_id = 42
+
+delete from orders where id=?
+  => REWRITE DELETE FROM orders WHERE (id = ?) AND orders.tenant_id = 42
+
+/* mysql-connector-j-9.1.0 (Revision: 0a6a8b3f) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout
+  => PASS
+
+SET character_set_results = NULL
+  => PASS
+
+SET autocommit=1
+  => PASS
+
+select @@session.transaction_read_only
+  => PASS
+
+SHOW WARNINGS
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session

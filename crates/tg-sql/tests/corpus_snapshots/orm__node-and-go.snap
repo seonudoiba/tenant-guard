@@ -1,0 +1,50 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+SELECT `id`, `total`, `createdAt`, `updatedAt` FROM `orders` AS `Order` WHERE `Order`.`id` = 17
+  => REWRITE SELECT `id`, `total`, `createdAt`, `updatedAt` FROM `orders` AS `Order` WHERE (`Order`.`id` = 17) AND `Order`.tenant_id = 42
+
+SELECT count(*) AS `count` FROM `orders` AS `Order`
+  => REWRITE SELECT count(*) AS `count` FROM `orders` AS `Order` WHERE `Order`.tenant_id = 42
+
+INSERT INTO `orders` (`id`,`total`,`createdAt`,`updatedAt`) VALUES (DEFAULT,?,?,?)
+  => REWRITE INSERT INTO `orders` (`id`, `total`, `createdAt`, `updatedAt`, tenant_id) VALUES (DEFAULT, ?, ?, ?, 42)
+
+UPDATE `orders` SET `status`=?,`updatedAt`=? WHERE `id` = ?
+  => REWRITE UPDATE `orders` SET `status` = ?, `updatedAt` = ? WHERE (`id` = ?) AND `orders`.tenant_id = 42
+
+SELECT `Order`.`id` AS `Order_id`, `Order`.`total` AS `Order_total` FROM `orders` `Order` WHERE ((`Order`.`id` = ?)) LIMIT 1
+  => REWRITE SELECT `Order`.`id` AS `Order_id`, `Order`.`total` AS `Order_total` FROM `orders` `Order` WHERE (((`Order`.`id` = ?))) AND `Order`.tenant_id = 42 LIMIT 1
+
+SELECT DISTINCT `distinctAlias`.`Order_id` AS `ids_Order_id` FROM (SELECT `Order`.`id` AS `Order_id` FROM `orders` `Order`) `distinctAlias` ORDER BY `Order_id` ASC LIMIT 10
+  => REWRITE SELECT DISTINCT `distinctAlias`.`Order_id` AS `ids_Order_id` FROM (SELECT `Order`.`id` AS `Order_id` FROM `orders` `Order` WHERE `Order`.tenant_id = 42) `distinctAlias` ORDER BY `Order_id` ASC LIMIT 10
+
+SELECT `app`.`orders`.`id`, `app`.`orders`.`total` FROM `app`.`orders` WHERE (`app`.`orders`.`id` = ? AND 1=1) LIMIT ? OFFSET ?
+  => REWRITE SELECT `app`.`orders`.`id`, `app`.`orders`.`total` FROM `app`.`orders` WHERE ((`app`.`orders`.`id` = ? AND 1 = 1)) AND `app`.`orders`.tenant_id = 42 LIMIT ? OFFSET ?
+
+SELECT COUNT(*) AS `_count._all` FROM (SELECT `app`.`orders`.`id` FROM `app`.`orders` WHERE 1=1) AS `sub`
+  => REWRITE SELECT COUNT(*) AS `_count._all` FROM (SELECT `app`.`orders`.`id` FROM `app`.`orders` WHERE (1 = 1) AND `app`.`orders`.tenant_id = 42) AS `sub`
+
+INSERT INTO `app`.`orders` (`customer_id`,`total`) VALUES (?,?)
+  => REWRITE INSERT INTO `app`.`orders` (`customer_id`, `total`, tenant_id) VALUES (?, ?, 42)
+
+SELECT * FROM `orders` WHERE `orders`.`id` = 17 AND `orders`.`deleted_at` IS NULL ORDER BY `orders`.`id` LIMIT 1
+  => REWRITE SELECT * FROM `orders` WHERE (`orders`.`id` = 17 AND `orders`.`deleted_at` IS NULL) AND `orders`.tenant_id = 42 ORDER BY `orders`.`id` LIMIT 1
+
+INSERT INTO `orders` (`created_at`,`updated_at`,`deleted_at`,`customer_id`,`total`) VALUES ('2026-12-24 10:00:00.123','2026-12-24 10:00:00.123',NULL,5,19.99)
+  => REWRITE INSERT INTO `orders` (`created_at`, `updated_at`, `deleted_at`, `customer_id`, `total`, tenant_id) VALUES ('2026-12-24 10:00:00.123', '2026-12-24 10:00:00.123', NULL, 5, 19.99, 42)
+
+UPDATE `orders` SET `status`='paid',`updated_at`='2026-12-24 10:00:00.123' WHERE `orders`.`deleted_at` IS NULL AND `id` = 17
+  => REWRITE UPDATE `orders` SET `status` = 'paid', `updated_at` = '2026-12-24 10:00:00.123' WHERE (`orders`.`deleted_at` IS NULL AND `id` = 17) AND `orders`.tenant_id = 42
+
+UPDATE `orders` SET `deleted_at`='2026-12-24 10:00:00.123' WHERE `orders`.`id` = 17 AND `orders`.`deleted_at` IS NULL
+  => REWRITE UPDATE `orders` SET `deleted_at` = '2026-12-24 10:00:00.123' WHERE (`orders`.`id` = 17 AND `orders`.`deleted_at` IS NULL) AND `orders`.tenant_id = 42
+
+SHOW FULL TABLES WHERE table_type = 'BASE TABLE'
+  => REFUSE forbidden_statement: SHOW TABLES may filter only with LIKE
+
+SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+  => REFUSE system_schema: `information_schema.TABLES`
+
+SHOW VARIABLES LIKE 'version'
+  => PASS

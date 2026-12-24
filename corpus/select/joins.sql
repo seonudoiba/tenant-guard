@@ -1,0 +1,22 @@
+-- Joins: every tenant table is filtered in its own scope.
+SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id;
+SELECT o.id, c.name FROM orders o INNER JOIN customers c ON c.id = o.customer_id WHERE o.status = 'paid';
+SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON c.id = o.customer_id;
+SELECT o.id, c.name FROM customers c RIGHT JOIN orders o ON c.id = o.customer_id;
+SELECT o.id, p.amount FROM orders o LEFT OUTER JOIN payments p ON p.order_id = o.id AND p.status = 'ok';
+SELECT * FROM orders, customers WHERE customers.id = orders.customer_id;
+SELECT * FROM orders o CROSS JOIN countries;
+SELECT o.id, ct.name FROM orders o JOIN countries ct ON ct.code = o.country;
+SELECT o.id, l.qty FROM orders o JOIN order_lines l ON l.order_id = o.id;
+SELECT l.id, l.qty FROM order_lines l WHERE l.qty > 2;
+SELECT r.amount FROM line_refunds r JOIN order_lines l ON l.id = r.line_id;
+SELECT o.id, c.name, i.number FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN invoices i ON i.order_id = o.id;
+SELECT * FROM orders o JOIN orders prev ON prev.customer_id = o.customer_id AND prev.id < o.id;
+SELECT * FROM orders o STRAIGHT_JOIN customers c ON c.id = o.customer_id;
+SELECT * FROM orders o JOIN customers c USING (customer_id);
+SELECT * FROM orders NATURAL JOIN customers;
+SELECT * FROM orders o USE INDEX (idx_status) WHERE o.status = 'open';
+SELECT * FROM orders o FORCE INDEX (PRIMARY) WHERE o.id > 100;
+SELECT u.email, t.name FROM users u JOIN tenants t ON t.id = u.tenant_id;
+SELECT * FROM orders o JOIN platform_users pu ON pu.id = o.created_by;
+SELECT * FROM orders o JOIN unknown_things x ON x.id = o.id;

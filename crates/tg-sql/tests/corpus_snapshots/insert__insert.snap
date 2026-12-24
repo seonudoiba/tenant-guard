@@ -1,0 +1,68 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+INSERT INTO orders (customer_id, total) VALUES (5, 19.99)
+  => REWRITE INSERT INTO orders (customer_id, total, tenant_id) VALUES (5, 19.99, 42)
+
+INSERT INTO orders (customer_id, total) VALUES (5, 19.99), (6, 5.00), (7, 12.50)
+  => REWRITE INSERT INTO orders (customer_id, total, tenant_id) VALUES (5, 19.99, 42), (6, 5.00, 42), (7, 12.50, 42)
+
+INSERT INTO orders (customer_id, total, tenant_id) VALUES (5, 19.99, 42)
+  => PASS
+
+INSERT INTO orders (customer_id, total, tenant_id) VALUES (5, 19.99, 7)
+  => REFUSE tenant_mismatch: `tenant_id` must equal the session's tenant
+
+INSERT INTO orders (customer_id, total) VALUES (?, ?)
+  => REWRITE INSERT INTO orders (customer_id, total, tenant_id) VALUES (?, ?, 42)
+
+INSERT INTO orders (customer_id, total, tenant_id) VALUES (?, ?, ?)
+  => REWRITE INSERT INTO orders (customer_id, total, tenant_id) VALUES (?, ?, ?)  -- check params [2]
+
+INSERT INTO orders SET customer_id = 5, total = 19.99
+  => REWRITE INSERT INTO orders SET customer_id = 5, total = 19.99, tenant_id = 42
+
+INSERT INTO orders VALUES (1, 5, 19.99)
+  => REFUSE insert_without_columns: INSERT into a tenant table needs an explicit column list
+
+INSERT IGNORE INTO orders (id, customer_id) VALUES (1, 5)
+  => REWRITE INSERT IGNORE INTO orders (id, customer_id, tenant_id) VALUES (1, 5, 42)
+
+INSERT INTO orders (id, total) VALUES (1, 10) ON DUPLICATE KEY UPDATE total = VALUES(total)
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (1, 10, 42) ON DUPLICATE KEY UPDATE total = IF(orders.tenant_id = 42, VALUES(total), total)
+
+INSERT INTO orders (id, total) VALUES (1, 10) AS new ON DUPLICATE KEY UPDATE total = new.total
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES (1, 10, 42) AS new ON DUPLICATE KEY UPDATE total = IF(orders.tenant_id = 42, new.total, total)
+
+INSERT INTO orders (id, total) VALUES (1, 10) ON DUPLICATE KEY UPDATE tenant_id = 7
+  => REFUSE tenant_mismatch: ON DUPLICATE KEY UPDATE may not change `tenant_id`
+
+REPLACE INTO orders (id, customer_id, total) VALUES (1, 5, 10)
+  => REFUSE replace_into_tenant: REPLACE can delete another tenant's row on a key conflict; use INSERT ... ON DUPLICATE KEY UPDATE
+
+INSERT INTO invoices (order_id, number) SELECT id, CONCAT('INV-', id) FROM orders WHERE status = 'paid'
+  => REWRITE INSERT INTO invoices (order_id, number, tenant_id) SELECT id, CONCAT('INV-', id), 42 FROM orders WHERE (status = 'paid') AND orders.tenant_id = 42
+
+INSERT INTO audit_events (kind, detail) VALUES ('login', JSON_OBJECT('ip', '10.0.0.1'))
+  => REWRITE INSERT INTO audit_events (kind, detail, tenant_id) VALUES ('login', JSON_OBJECT('ip', '10.0.0.1'), 42)
+
+INSERT INTO `app`.`orders` (`customer_id`, `total`) VALUES (5, 1)
+  => REWRITE INSERT INTO `app`.`orders` (`customer_id`, `total`, tenant_id) VALUES (5, 1, 42)
+
+INSERT INTO sessions (id, payload, last_activity) VALUES ('k1d9c', 'x', 1766500000)
+  => PASS
+
+INSERT INTO jobs (queue, payload, attempts) VALUES ('default', '{}', 0)
+  => PASS
+
+INSERT INTO countries (code, name) VALUES ('XX', 'Nowhere')
+  => REFUSE global_write: `countries`
+
+INSERT INTO tenants (name) VALUES ('evil')
+  => REFUSE root_insert_delete: `tenants`
+
+INSERT INTO order_lines (order_id, qty) VALUES (17, 2)
+  => REFUSE derived_write: inserting into derived table `order_lines` is not supported yet
+
+INSERT INTO platform_users (email) VALUES ('me@example.com')
+  => REFUSE deny_table: `platform_users`

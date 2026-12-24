@@ -1,0 +1,86 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+select * from `orders` where `orders`.`id` = ? limit 1
+  => REWRITE SELECT * FROM `orders` WHERE (`orders`.`id` = ?) AND `orders`.tenant_id = 42 LIMIT 1
+
+select * from `orders` where `status` = ? and `orders`.`deleted_at` is null
+  => REWRITE SELECT * FROM `orders` WHERE (`status` = ? AND `orders`.`deleted_at` IS NULL) AND `orders`.tenant_id = 42
+
+select count(*) as aggregate from `orders` where `status` = ?
+  => REWRITE SELECT count(*) AS aggregate FROM `orders` WHERE (`status` = ?) AND `orders`.tenant_id = 42
+
+select exists(select * from `orders` where `customer_id` = ?) as `exists`
+  => REWRITE SELECT EXISTS (SELECT * FROM `orders` WHERE (`customer_id` = ?) AND `orders`.tenant_id = 42) AS `exists`
+
+select * from `orders` limit 15 offset 0
+  => REWRITE SELECT * FROM `orders` WHERE `orders`.tenant_id = 42 LIMIT 15 OFFSET 0
+
+select * from `customers` where `customers`.`id` in (5, 6, 7)
+  => REWRITE SELECT * FROM `customers` WHERE (`customers`.`id` IN (5, 6, 7)) AND `customers`.tenant_id = 42
+
+select * from `customers` where exists (select * from `orders` where `customers`.`id` = `orders`.`customer_id` and `status` = ?)
+  => REWRITE SELECT * FROM `customers` WHERE (EXISTS (SELECT * FROM `orders` WHERE (`customers`.`id` = `orders`.`customer_id` AND `status` = ?) AND `orders`.tenant_id = 42)) AND `customers`.tenant_id = 42
+
+select `customers`.*, (select count(*) from `orders` where `customers`.`id` = `orders`.`customer_id`) as `orders_count` from `customers`
+  => REWRITE SELECT `customers`.*, (SELECT count(*) FROM `orders` WHERE (`customers`.`id` = `orders`.`customer_id`) AND `orders`.tenant_id = 42) AS `orders_count` FROM `customers` WHERE `customers`.tenant_id = 42
+
+select * from `orders` where `id` > ? order by `id` asc limit 1000
+  => REWRITE SELECT * FROM `orders` WHERE (`id` > ?) AND `orders`.tenant_id = 42 ORDER BY `id` ASC LIMIT 1000
+
+select * from `orders` where `orders`.`id` = ? limit 1 for update
+  => REWRITE SELECT * FROM `orders` WHERE (`orders`.`id` = ?) AND `orders`.tenant_id = 42 LIMIT 1 FOR UPDATE
+
+select * from `products` where json_unquote(json_extract(`attributes`, '$."color"')) = ?
+  => REWRITE SELECT * FROM `products` WHERE (json_unquote(json_extract(`attributes`, '$."color"')) = ?) AND `products`.tenant_id = 42
+
+select * from `orders` where date(`created_at`) = ?
+  => REWRITE SELECT * FROM `orders` WHERE (date(`created_at`) = ?) AND `orders`.tenant_id = 42
+
+select `order_lines`.*, `orders`.`customer_id` as `laravel_through_key` from `order_lines` inner join `orders` on `orders`.`id` = `order_lines`.`order_id` where `orders`.`customer_id` = ?
+  => REWRITE SELECT `order_lines`.*, `orders`.`customer_id` AS `laravel_through_key` FROM `order_lines` INNER JOIN `orders` ON `orders`.`id` = `order_lines`.`order_id` WHERE (`orders`.`customer_id` = ?) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = `order_lines`.order_id) AND __tg_p1.tenant_id = 42) AND `orders`.tenant_id = 42
+
+insert into `orders` (`customer_id`, `total`, `updated_at`, `created_at`) values (?, ?, ?, ?)
+  => REWRITE INSERT INTO `orders` (`customer_id`, `total`, `updated_at`, `created_at`, tenant_id) VALUES (?, ?, ?, ?, 42)
+
+insert into `orders` (`id`, `total`) values (?, ?) on duplicate key update `total` = values(`total`)
+  => REWRITE INSERT INTO `orders` (`id`, `total`, tenant_id) VALUES (?, ?, 42) ON DUPLICATE KEY UPDATE `total` = IF(`orders`.tenant_id = 42, values(`total`), `total`)
+
+update `orders` set `status` = ?, `orders`.`updated_at` = ? where `id` = ?
+  => REWRITE UPDATE `orders` SET `status` = ?, `orders`.`updated_at` = ? WHERE (`id` = ?) AND `orders`.tenant_id = 42
+
+update `orders` set `deleted_at` = ?, `orders`.`updated_at` = ? where `id` = ? and `orders`.`deleted_at` is null
+  => REWRITE UPDATE `orders` SET `deleted_at` = ?, `orders`.`updated_at` = ? WHERE (`id` = ? AND `orders`.`deleted_at` IS NULL) AND `orders`.tenant_id = 42
+
+delete from `orders` where `id` = ?
+  => REWRITE DELETE FROM `orders` WHERE (`id` = ?) AND `orders`.tenant_id = 42
+
+select * from `sessions` where `id` = ? limit 1
+  => PASS
+
+insert into `sessions` (`payload`, `last_activity`, `user_id`, `ip_address`, `user_agent`, `id`) values (?, ?, ?, ?, ?, ?)
+  => PASS
+
+select * from `cache` where `key` in (?)
+  => PASS
+
+insert into `cache` (`key`, `value`, `expiration`) values (?, ?, ?) on duplicate key update `value` = values(`value`), `expiration` = values(`expiration`)
+  => PASS
+
+select * from `jobs` where `queue` = ? and ((`reserved_at` is null and `available_at` <= ?) or (`reserved_at` <= ?)) order by `id` asc limit 1 for update skip locked
+  => PASS
+
+update `jobs` set `reserved_at` = ?, `attempts` = ? where `id` = ?
+  => PASS
+
+insert into `failed_jobs` (`uuid`, `connection`, `queue`, `payload`, `exception`, `failed_at`) values (?, ?, ?, ?, ?, ?)
+  => PASS
+
+select `migration` from `migrations` order by `batch` asc, `migration` asc
+  => PASS
+
+set names 'utf8mb4' collate 'utf8mb4_unicode_ci'
+  => PASS
+
+set session sql_mode='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'
+  => PASS

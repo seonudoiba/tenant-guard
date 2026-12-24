@@ -1,0 +1,123 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+SELECT * FROM orders PARTITION (p2026)
+  => REWRITE SELECT * FROM orders PARTITION (p2026) WHERE orders.tenant_id = 42
+
+SELECT HIGH_PRIORITY * FROM orders
+  => REWRITE SELECT HIGH_PRIORITY * FROM orders WHERE orders.tenant_id = 42
+
+SELECT SQL_NO_CACHE * FROM orders
+  => REWRITE SELECT SQL_NO_CACHE * FROM orders WHERE orders.tenant_id = 42
+
+SELECT SQL_BIG_RESULT status, COUNT(*) FROM orders GROUP BY status
+  => REWRITE SELECT SQL_BIG_RESULT status, COUNT(*) FROM orders WHERE orders.tenant_id = 42 GROUP BY status
+
+SELECT * FROM orders o IGNORE INDEX FOR ORDER BY (idx_created) ORDER BY o.created_at
+  => REWRITE SELECT * FROM orders o IGNORE INDEX FOR ORDER BY (idx_created) WHERE o.tenant_id = 42 ORDER BY o.created_at
+
+SELECT * FROM orders WHERE created_at > NOW() - INTERVAL 1 DAY
+  => REWRITE SELECT * FROM orders WHERE (created_at > NOW() - INTERVAL 1 DAY) AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE created_at > DATE_SUB(NOW(), INTERVAL 7 DAY)
+  => REWRITE SELECT * FROM orders WHERE (created_at > DATE_SUB(NOW(), INTERVAL 7 DAY)) AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE created_at > TIMESTAMP '2026-01-01 00:00:00'
+  => REWRITE SELECT * FROM orders WHERE (created_at > TIMESTAMP '2026-01-01 00:00:00') AND orders.tenant_id = 42
+
+SELECT CONVERT(note USING utf8mb4) FROM orders
+  => REWRITE SELECT CONVERT(note USING utf8mb4) FROM orders WHERE orders.tenant_id = 42
+
+SELECT _utf8mb4'abc' COLLATE utf8mb4_bin
+  => PASS
+
+SELECT * FROM customers WHERE name COLLATE utf8mb4_bin = 'Ada'
+  => REWRITE SELECT * FROM customers WHERE (name COLLATE utf8mb4_bin = 'Ada') AND customers.tenant_id = 42
+
+SELECT X'ff', B'101', 0x1F
+  => PASS
+
+SELECT POSITION('a' IN name), TRIM(LEADING 'x' FROM name), SUBSTRING(name FROM 2 FOR 3) FROM customers
+  => REWRITE SELECT POSITION('a' IN name), TRIM(LEADING 'x' FROM name), SUBSTRING(name FROM 2 FOR 3) FROM customers WHERE customers.tenant_id = 42
+
+SELECT * FROM customers WHERE name REGEXP '^A'
+  => REWRITE SELECT * FROM customers WHERE (name REGEXP '^A') AND customers.tenant_id = 42
+
+SELECT * FROM customers WHERE name RLIKE '^A'
+  => REWRITE SELECT * FROM customers WHERE (name RLIKE '^A') AND customers.tenant_id = 42
+
+SELECT * FROM products WHERE 3 MEMBER OF (attributes->'$.sizes')
+  => REWRITE SELECT * FROM products WHERE (3 MEMBER OF(attributes -> '$.sizes')) AND products.tenant_id = 42
+
+SELECT JSON_VALUE(attributes, '$.weight' RETURNING DECIMAL(6,2)) FROM products
+  => REWRITE SELECT JSON_VALUE(attributes, '$.weight' RETURNING DECIMAL(6,2)) FROM products WHERE products.tenant_id = 42
+
+SELECT * FROM products WHERE MATCH(name) AGAINST ('shoe' WITH QUERY EXPANSION)
+  => REWRITE SELECT * FROM products WHERE (MATCH (name) AGAINST ('shoe' WITH QUERY EXPANSION)) AND products.tenant_id = 42
+
+SELECT * FROM products WHERE MATCH(name) AGAINST ('+red -blue' IN BOOLEAN MODE)
+  => REWRITE SELECT * FROM products WHERE (MATCH (name) AGAINST ('+red -blue' IN BOOLEAN MODE)) AND products.tenant_id = 42
+
+SELECT id DIV 2 FROM orders
+  => REWRITE SELECT id DIV 2 FROM orders WHERE orders.tenant_id = 42
+
+SELECT id XOR 1 FROM orders
+  => REWRITE SELECT id XOR 1 FROM orders WHERE orders.tenant_id = 42
+
+SELECT GET_FORMAT(DATE, 'ISO')
+  => PASS
+
+SELECT CURRENT_TIMESTAMP(6), LOCALTIME, UTC_TIMESTAMP()
+  => PASS
+
+SELECT * FROM orders ORDER BY id LIMIT 1 FOR UPDATE NOWAIT
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42 ORDER BY id LIMIT 1 FOR UPDATE NOWAIT
+
+SELECT * FROM orders ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+
+SELECT * FROM orders o FOR UPDATE OF o
+  => REWRITE SELECT * FROM orders o WHERE o.tenant_id = 42 FOR UPDATE OF o
+
+SELECT @rank := @rank + 1 AS r, id FROM orders
+  => REWRITE SELECT @rank := @rank + 1 AS r, id FROM orders WHERE orders.tenant_id = 42
+
+SELECT IF(total > 100, 'big', 'small') FROM orders
+  => REWRITE SELECT IF(total > 100, 'big', 'small') FROM orders WHERE orders.tenant_id = 42
+
+VALUES ROW(1, 2), ROW(3, 4)
+  => PASS
+
+INSERT INTO orders (id, total) VALUES ROW(1, 10), ROW(2, 20)
+  => REWRITE INSERT INTO orders (id, total, tenant_id) VALUES ROW(1, 10, 42), ROW(2, 20, 42)
+
+INSERT LOW_PRIORITY INTO orders (customer_id) VALUES (5)
+  => REWRITE INSERT LOW_PRIORITY INTO orders (customer_id, tenant_id) VALUES (5, 42)
+
+INSERT DELAYED INTO orders (customer_id) VALUES (5)
+  => REWRITE INSERT DELAYED INTO orders (customer_id, tenant_id) VALUES (5, 42)
+
+INSERT HIGH_PRIORITY INTO orders (customer_id) VALUES (5)
+  => REWRITE INSERT HIGH_PRIORITY INTO orders (customer_id, tenant_id) VALUES (5, 42)
+
+UPDATE LOW_PRIORITY orders SET status = 'x' WHERE id = 1
+  => REFUSE unknown_table: `LOW_PRIORITY` is not in the registry
+
+UPDATE IGNORE orders SET status = 'x' WHERE id = 1
+  => REFUSE unknown_table: `IGNORE` is not in the registry
+
+SELECT * FROM orders ORDER BY id OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42 ORDER BY id OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY
+
+SELECT * FROM orders o WHERE o.id = 1 UNION SELECT * FROM orders o2 WHERE o2.id = 2 ORDER BY 1 LIMIT 1
+  => REWRITE SELECT * FROM orders o WHERE (o.id = 1) AND o.tenant_id = 42 UNION SELECT * FROM orders o2 WHERE (o2.id = 2) AND o2.tenant_id = 42 ORDER BY 1 LIMIT 1
+
+SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders
+  => REWRITE SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders WHERE orders.tenant_id = 42
+
+SELECT /*!40001 SQL_NO_CACHE */ * FROM orders
+  => REWRITE SELECT SQL_NO_CACHE * FROM orders WHERE orders.tenant_id = 42
+
+SELECT * FROM orders # trailing hash comment
+WHERE id = 1
+  => REWRITE SELECT * FROM orders WHERE (id = 1) AND orders.tenant_id = 42

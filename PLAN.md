@@ -538,6 +538,7 @@ tenant-guard/
 │   ├── delete/
 │   ├── orm/                      # queries as Eloquent, Django ORM, ActiveRecord, Hibernate print them
 │   ├── unparseable/              # known parser gaps, with upstream issue links
+│   ├── registry.toml             # the schema every corpus statement is written against
 │   └── README.md                 # how to contribute queries from your own app
 │
 ├── fuzz/

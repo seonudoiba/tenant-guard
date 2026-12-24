@@ -1,0 +1,35 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+SELECT * FROM orders WHERE id = 3 LOCK IN SHARE MODE
+  => REFUSE unparseable: sql parser error: Expected: end of statement, found: LOCK at Line: 1, Column: 35
+
+UPDATE orders o, customers c SET o.country = c.country WHERE c.id = o.customer_id
+  => REFUSE unparseable: sql parser error: Expected: SET, found: , at Line: 1, Column: 16
+
+SELECT EXTRACT(YEAR_MONTH FROM created_at) FROM orders
+  => REFUSE unparseable: sql parser error: Expected: date/time field, found: YEAR_MONTH at Line: 1, Column: 16
+
+SELECT CAST(note AS CHAR CHARACTER SET utf8mb4) FROM orders
+  => REFUSE unparseable: sql parser error: Expected: ), found: CHARACTER at Line: 1, Column: 26
+
+SELECT * FROM customers WHERE name SOUNDS LIKE 'Ada'
+  => REFUSE unparseable: sql parser error: Expected: end of statement, found: SOUNDS at Line: 1, Column: 36
+
+SELECT id MOD 2 FROM orders
+  => REFUSE unparseable: sql parser error: Expected: end of statement, found: 2 at Line: 1, Column: 15
+
+SELECT * FROM orders WHERE id = 1 INTO @x
+  => REFUSE unparseable: sql parser error: Expected: end of statement, found: INTO at Line: 1, Column: 35
+
+TABLE orders
+  => REFUSE unparseable: sql parser error: Expected: an SQL statement, found: TABLE at Line: 1, Column: 1
+
+DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE id = 1
+  => REFUSE unparseable: sql parser error: Expected: FROM, found: QUICK at Line: 1, Column: 21
+
+SELECT * FROM orders WHERE id = 1 LIMIT ROWS EXAMINED 1000
+  => REFUSE unparseable: sql parser error: Expected: end of statement, found: EXAMINED at Line: 1, Column: 46
+
+SELECT * FROM orders FOR SYSTEM_TIME AS OF TIMESTAMP '2026-01-01 00:00:00'
+  => REFUSE unparseable: sql parser error: Expected: one of UPDATE or SHARE, found: SYSTEM_TIME at Line: 1, Column: 26

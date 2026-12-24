@@ -1,0 +1,23 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+SELECT t0.id AS id_1, t0.total AS total_2, t0.customer_id AS customer_id_3 FROM orders t0 WHERE t0.id = ?
+  => REWRITE SELECT t0.id AS id_1, t0.total AS total_2, t0.customer_id AS customer_id_3 FROM orders t0 WHERE (t0.id = ?) AND t0.tenant_id = 42
+
+SELECT o0_.id AS id_0, o0_.total AS total_1 FROM orders o0_ INNER JOIN customers c1_ ON o0_.customer_id = c1_.id WHERE c1_.vip = ? LIMIT 10
+  => REWRITE SELECT o0_.id AS id_0, o0_.total AS total_1 FROM orders o0_ INNER JOIN customers c1_ ON o0_.customer_id = c1_.id WHERE (c1_.vip = ?) AND o0_.tenant_id = 42 AND c1_.tenant_id = 42 LIMIT 10
+
+SELECT DISTINCT id_0 FROM (SELECT o0_.id AS id_0, o0_.total AS total_1 FROM orders o0_) dctrn_result LIMIT 10
+  => REWRITE SELECT DISTINCT id_0 FROM (SELECT o0_.id AS id_0, o0_.total AS total_1 FROM orders o0_ WHERE o0_.tenant_id = 42) dctrn_result LIMIT 10
+
+SELECT count(DISTINCT o0_.id) AS sclr_0 FROM orders o0_
+  => REWRITE SELECT count(DISTINCT o0_.id) AS sclr_0 FROM orders o0_ WHERE o0_.tenant_id = 42
+
+INSERT INTO orders (customer_id, total) VALUES (?, ?)
+  => REWRITE INSERT INTO orders (customer_id, total, tenant_id) VALUES (?, ?, 42)
+
+UPDATE orders SET status = ? WHERE id = ?
+  => REWRITE UPDATE orders SET status = ? WHERE (id = ?) AND orders.tenant_id = 42
+
+DELETE FROM orders WHERE id = ?
+  => REWRITE DELETE FROM orders WHERE (id = ?) AND orders.tenant_id = 42

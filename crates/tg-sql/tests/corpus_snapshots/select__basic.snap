@@ -1,0 +1,122 @@
+---
+source: crates/tg-sql/tests/corpus.rs
+---
+SELECT * FROM orders
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42
+
+SELECT id, total FROM orders WHERE id = 17
+  => REWRITE SELECT id, total FROM orders WHERE (id = 17) AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE status = 'paid' AND total > 100 ORDER BY created_at DESC LIMIT 20
+  => REWRITE SELECT * FROM orders WHERE (status = 'paid' AND total > 100) AND orders.tenant_id = 42 ORDER BY created_at DESC LIMIT 20
+
+SELECT * FROM orders WHERE id IN (1, 2, 3)
+  => REWRITE SELECT * FROM orders WHERE (id IN (1, 2, 3)) AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE customer_id = 5 OR customer_id = 6
+  => REWRITE SELECT * FROM orders WHERE (customer_id = 5 OR customer_id = 6) AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE note LIKE '%gift%'
+  => REWRITE SELECT * FROM orders WHERE (note LIKE '%gift%') AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE created_at BETWEEN '2026-01-01' AND '2026-01-31'
+  => REWRITE SELECT * FROM orders WHERE (created_at BETWEEN '2026-01-01' AND '2026-01-31') AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE shipped_at IS NULL
+  => REWRITE SELECT * FROM orders WHERE (shipped_at IS NULL) AND orders.tenant_id = 42
+
+SELECT DISTINCT status FROM orders
+  => REWRITE SELECT DISTINCT status FROM orders WHERE orders.tenant_id = 42
+
+SELECT * FROM orders LIMIT 10 OFFSET 40
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42 LIMIT 10 OFFSET 40
+
+SELECT * FROM orders LIMIT 40, 10
+  => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42 LIMIT 40, 10
+
+SELECT o.* FROM orders AS o WHERE o.total >= 50
+  => REWRITE SELECT o.* FROM orders AS o WHERE (o.total >= 50) AND o.tenant_id = 42
+
+SELECT * FROM app.orders WHERE id = 3
+  => REWRITE SELECT * FROM app.orders WHERE (id = 3) AND app.orders.tenant_id = 42
+
+SELECT * FROM `orders` WHERE `id` = 3
+  => REWRITE SELECT * FROM `orders` WHERE (`id` = 3) AND `orders`.tenant_id = 42
+
+SELECT * FROM `app`.`orders` `o` WHERE `o`.`status` = 'open'
+  => REWRITE SELECT * FROM `app`.`orders` `o` WHERE (`o`.`status` = 'open') AND `o`.tenant_id = 42
+
+SELECT * FROM orders WHERE id = 3 FOR UPDATE
+  => REWRITE SELECT * FROM orders WHERE (id = 3) AND orders.tenant_id = 42 FOR UPDATE
+
+SELECT * FROM orders WHERE id = 3 FOR SHARE
+  => REWRITE SELECT * FROM orders WHERE (id = 3) AND orders.tenant_id = 42 FOR SHARE
+
+SELECT * FROM orders WHERE id = ?
+  => REWRITE SELECT * FROM orders WHERE (id = ?) AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE customer_id = ? AND status IN (?, ?) LIMIT ?
+  => REWRITE SELECT * FROM orders WHERE (customer_id = ? AND status IN (?, ?)) AND orders.tenant_id = 42 LIMIT ?
+
+SELECT name FROM customers WHERE email = 'ada@example.com'
+  => REWRITE SELECT name FROM customers WHERE (email = 'ada@example.com') AND customers.tenant_id = 42
+
+SELECT * FROM users WHERE LOWER(email) = LOWER('Ada@Example.com')
+  => REWRITE SELECT * FROM users WHERE (LOWER(email) = LOWER('Ada@Example.com')) AND users.tenant_id = 42
+
+SELECT * FROM products WHERE JSON_EXTRACT(attributes, '$.color') = 'red'
+  => REWRITE SELECT * FROM products WHERE (JSON_EXTRACT(attributes, '$.color') = 'red') AND products.tenant_id = 42
+
+SELECT * FROM products WHERE attributes->>'$.size' = 'L'
+  => REWRITE SELECT * FROM products WHERE (attributes ->> '$.size' = 'L') AND products.tenant_id = 42
+
+SELECT * FROM products WHERE MATCH(name, description) AGAINST ('red shoes' IN NATURAL LANGUAGE MODE)
+  => REWRITE SELECT * FROM products WHERE (MATCH (name, description) AGAINST ('red shoes' IN NATURAL LANGUAGE MODE)) AND products.tenant_id = 42
+
+SELECT id, CASE WHEN total > 100 THEN 'big' ELSE 'small' END AS size FROM orders
+  => REWRITE SELECT id, CASE WHEN total > 100 THEN 'big' ELSE 'small' END AS size FROM orders WHERE orders.tenant_id = 42
+
+SELECT id, IFNULL(note, '') AS note, COALESCE(shipped_at, created_at) AS t FROM orders
+  => REWRITE SELECT id, IFNULL(note, '') AS note, COALESCE(shipped_at, created_at) AS t FROM orders WHERE orders.tenant_id = 42
+
+SELECT SQL_CALC_FOUND_ROWS * FROM orders LIMIT 10
+  => REWRITE SELECT SQL_CALC_FOUND_ROWS * FROM orders WHERE orders.tenant_id = 42 LIMIT 10
+
+SELECT * FROM orders WHERE tenant_id = 42
+  => REWRITE SELECT * FROM orders WHERE (tenant_id = 42) AND orders.tenant_id = 42
+
+SELECT * FROM orders WHERE tenant_id = 7
+  => REWRITE SELECT * FROM orders WHERE (tenant_id = 7) AND orders.tenant_id = 42
+
+SELECT * FROM countries ORDER BY name
+  => PASS
+
+SELECT code, rate FROM currencies WHERE code = 'EUR'
+  => PASS
+
+SELECT * FROM plans
+  => PASS
+
+SELECT payload FROM sessions WHERE id = 'k1d9c'
+  => PASS
+
+SELECT * FROM tenants
+  => REWRITE SELECT * FROM tenants WHERE tenants.id = 42
+
+SELECT name, plan_id FROM tenants WHERE id = 42
+  => REWRITE SELECT name, plan_id FROM tenants WHERE (id = 42) AND tenants.id = 42
+
+SELECT 1
+  => PASS
+
+SELECT NOW(), CURRENT_DATE, UUID()
+  => PASS
+
+SELECT @@version, @@session.transaction_isolation
+  => PASS
+
+SELECT DATABASE(), CONNECTION_ID(), LAST_INSERT_ID()
+  => PASS
+
+SELECT FOUND_ROWS()
+  => PASS

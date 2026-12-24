@@ -1,0 +1,25 @@
+-- Subqueries, derived tables, CTEs, UNION and window functions.
+SELECT * FROM orders WHERE customer_id IN (SELECT id FROM customers WHERE vip = 1);
+SELECT * FROM orders WHERE customer_id NOT IN (SELECT id FROM customers WHERE blocked = 1);
+SELECT * FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
+SELECT * FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
+SELECT c.name, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) AS n FROM customers c;
+SELECT * FROM orders WHERE total > (SELECT AVG(total) FROM orders);
+SELECT * FROM orders WHERE total > ALL (SELECT total FROM orders WHERE status = 'refunded');
+SELECT t.status, t.n FROM (SELECT status, COUNT(*) AS n FROM orders GROUP BY status) AS t;
+SELECT * FROM (SELECT * FROM (SELECT id, total FROM orders) a) b WHERE b.total > 5;
+WITH big AS (SELECT * FROM orders WHERE total > 100) SELECT * FROM big;
+WITH big AS (SELECT id FROM orders WHERE total > 100), paid AS (SELECT order_id FROM payments) SELECT * FROM big JOIN paid ON paid.order_id = big.id;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10) SELECT i FROM n;
+WITH RECURSIVE tree AS (SELECT id, parent_id FROM products WHERE parent_id IS NULL UNION ALL SELECT p.id, p.parent_id FROM products p JOIN tree ON p.parent_id = tree.id) SELECT * FROM tree;
+SELECT id FROM orders UNION SELECT order_id FROM invoices;
+SELECT id FROM orders UNION ALL SELECT id FROM orders WHERE status = 'void' ORDER BY id LIMIT 10;
+(SELECT id FROM orders ORDER BY id LIMIT 1) UNION (SELECT id FROM orders ORDER BY id DESC LIMIT 1);
+SELECT id FROM orders INTERSECT SELECT order_id FROM payments;
+SELECT id FROM orders EXCEPT SELECT order_id FROM payments;
+SELECT id, total, SUM(total) OVER (ORDER BY created_at) AS running FROM orders;
+SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY created_at DESC) AS rn FROM orders;
+SELECT * FROM (SELECT id, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)) t WHERE rn = 1;
+SELECT * FROM orders o, LATERAL (SELECT COUNT(*) AS n FROM order_lines l WHERE l.order_id = o.id) x;
+SELECT * FROM JSON_TABLE('[1,2]', '$[*]' COLUMNS (v INT PATH '$')) AS jt;
+SELECT * FROM orders WHERE (customer_id, status) IN (SELECT id, 'open' FROM customers);
