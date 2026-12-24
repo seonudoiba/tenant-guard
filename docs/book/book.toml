@@ -1,0 +1,22 @@
+[book]
+title = "tenant-guard"
+description = "Row-level tenant isolation for MySQL and MariaDB"
+authors = ["tenant-guard contributors"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../../target/book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/seonudoiba/tenant-guard"
+edit-url-template = "https://github.com/seonudoiba/tenant-guard/edit/master/docs/book/{path}"
+no-section-label = false
+
+[output.html.search]
+enable = true
+
+[output.html.fold]
+enable = true
+level = 1

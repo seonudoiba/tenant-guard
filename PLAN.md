@@ -586,14 +586,18 @@ tenant-guard/
 │   │   ├── book.toml
 │   │   └── src/
 │   │       ├── SUMMARY.md
-│   │       ├── quick-start.md
+│   │       ├── introduction.md
+│   │       ├── quick-start.md    # includes quick-start.sh, which tests/e2e/docs.sh runs
+│   │       ├── installation.md
 │   │       ├── concepts.md
 │   │       ├── threat-model.md
 │   │       ├── binding.md
+│   │       ├── token-format.md   # includes signers/sign.{php,py,mjs}; test vectors
 │   │       ├── registry.md
 │   │       ├── rules.md
 │   │       ├── modes-and-rollout.md
 │   │       ├── configuration.md
+│   │       ├── cli.md
 │   │       ├── error-codes.md
 │   │       ├── audit-log.md
 │   │       ├── metrics.md

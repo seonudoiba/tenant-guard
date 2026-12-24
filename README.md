@@ -9,6 +9,11 @@ the `WHERE tenant_id = …` condition. It refuses what it cannot prove safe.
 > **Status:** in planning, not usable yet. This README describes the intended
 > behaviour. See [PLAN.md](PLAN.md) for the design and roadmap.
 
+**Documentation:** the [docs site](docs/book/src/introduction.md) describes what the
+code does today: a quick start, concepts, the threat model, and reference pages
+for the configuration, error codes, audit log and metrics. Build it with
+[mdBook](https://rust-lang.github.io/mdBook/): `mdbook serve docs/book`.
+
 ---
 
 ## What it does
@@ -332,9 +337,11 @@ cur.execute("SET @__tenant = %s", [tenant_token.sign(tenant_id, secret)])
 await conn.query("SET @__tenant = ?", [sign(tenantId, secret)]);
 ```
 
-The token is checked by the proxy and never reaches the database. Signers are
-available for PHP, Python, Node.js, Go, Java and Ruby, and the format is documented
-in [`docs/spec/token-v1.md`](docs/spec/token-v1.md) so you can write your own.
+The token is checked by the proxy and never reaches the database. The format is
+documented, with test vectors, on the
+[Token format](docs/book/src/token-format.md) page, so you can write your own
+signer. That page also has short tested signers for PHP, Python and Node.js to
+copy. Signing libraries for PHP, Python, Node.js, Go, Java and Ruby are planned.
 
 Framework guides show where this line goes (middleware or a connection hook):
 Laravel, Symfony, Django, Rails, Spring Boot, Express/NestJS and Go `database/sql`.
@@ -531,6 +538,12 @@ The packaging has its own tests:
 - `tests/e2e/helm.sh` lints the Helm chart, then installs it in k3s, in Docker,
   in both modes. It checks logins and isolation through it, metrics, reload, and
   upgrades with and without a restart.
+
+`tests/e2e/docs.sh` tests the docs site:
+- it builds the book and checks every internal link;
+- it compares the error codes and metrics pages with the code;
+- it verifies the token signers and test vectors with the proxy;
+- it runs the quick start against MySQL 8.4.
 
 Two generated-input tests look for what hand-written cases miss:
 
