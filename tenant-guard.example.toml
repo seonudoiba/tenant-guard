@@ -30,6 +30,12 @@ user = "tenant_guard"            # the proxy's own database user (DML rights onl
 password_file = "secrets/backend.pass"
 # password_env = "TG_BACKEND_PASSWORD"
 database = "app"                 # used when the client names no database
+# When a client disconnects, its backend connection is reset (COM_RESET_CONNECTION)
+# and kept for the next client that logs in the same way (capabilities, character
+# set, database), which saves the TCP, TLS and login round trips. A connection is
+# never shared by two clients at once. 0 turns the pool off.
+pool_max_idle = 16
+pool_idle_seconds = 60           # close idle connections after this (below wait_timeout)
 
 # TLS to the database, as MySQL's --ssl-mode:
 #   disabled         never

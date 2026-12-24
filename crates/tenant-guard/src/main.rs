@@ -14,7 +14,7 @@ use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
 use tg_observe::AuditLog;
 use tg_policy::{Tenant, TenantId, registry::IdType, token};
-use tg_proxy::{ProxyConfig, Shared};
+use tg_proxy::{PoolConfig, ProxyConfig, Shared};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -302,8 +302,13 @@ async fn run(cfg: Config, path: &Path, base: &Path) -> anyhow::Result<()> {
         max_packet: cfg.limits.max_packet_mb << 20,
         plan_cache_bytes: cfg.limits.plan_cache_mb << 20,
         backend_tls: cfg.backend_tls(base)?,
+        pool: PoolConfig {
+            max_idle: cfg.backend.pool_max_idle,
+            idle_timeout: std::time::Duration::from_secs(cfg.backend.pool_idle_seconds.max(1)),
+        },
     };
     let shared = Arc::new(Shared::new(proxy_cfg, policy, audit).await?);
+    shared.spawn_pool_reaper();
     let reloader = Arc::new(reload::Reloader::new(path, base, &cfg, shared.clone()));
     #[cfg(unix)]
     {

@@ -473,6 +473,17 @@ statement takes 7–41 µs on a cache hit and 44–241 µs without the cache
 (`cargo run --release -p tg-sql --example decision_time`). Prepared statements
 are analysed once, at prepare time.
 
+**Connection pool.** When a client disconnects, its backend connection is reset
+(`COM_RESET_CONNECTION`: an open transaction is rolled back, and variables,
+temporary tables, prepared statements and locks are dropped) and kept for the
+next client that logs in with the same options (capabilities, character set,
+database). That client skips the TCP, TLS and login round trips, which matters
+most for PHP and other stacks that connect once per request. A connection is
+never shared by two clients at once; one whose reset fails, or that no longer
+answers, is closed. `pool_max_idle` (default 16; 0 turns the pool off) and
+`pool_idle_seconds` (default 60) under `[backend]` set the size and how long an
+idle connection is kept. `tg_backend_pool_*` metrics count reuse and closes.
+
 Run the measurement yourself with `tests/e2e/bench.sh`. In production, the
 `tg_decision_seconds` histogram (by cache result) and `tg_plan_cache_lookups_total`
 show the same numbers.

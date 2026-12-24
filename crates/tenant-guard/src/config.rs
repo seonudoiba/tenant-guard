@@ -153,12 +153,26 @@ pub struct Backend {
     /// Name of an environment variable holding the password.
     pub password_env: Option<String>,
     pub database: Option<String>,
+    /// Most idle backend connections kept for reuse; 0 turns the pool off.
+    #[serde(default = "default_pool_max_idle")]
+    pub pool_max_idle: usize,
+    /// Seconds an idle backend connection is kept before it is closed.
+    #[serde(default = "default_pool_idle_seconds")]
+    pub pool_idle_seconds: u64,
     #[serde(default)]
     pub tls: BackendTlsConfig,
 }
 
 fn default_backend() -> String {
     "127.0.0.1:3306".into()
+}
+
+fn default_pool_max_idle() -> usize {
+    16
+}
+
+fn default_pool_idle_seconds() -> u64 {
+    60
 }
 
 #[derive(Debug, Deserialize, Default)]

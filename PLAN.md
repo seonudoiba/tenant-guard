@@ -162,7 +162,7 @@ expected actors (`[policy] platform_actors = ["job:*", "migrate"]`).
 | Topic | Rule |
 |---|---|
 | Backend affinity | A client connection keeps one backend connection for its whole life, because transactions, variables, temporary tables, `USE` and prepared statements belong to the connection. The pool only saves the cost of opening connections. |
-| Returning to the pool | On client disconnect: `COM_RESET_CONNECTION`, then back to the pool. If the reset fails, the connection is closed. |
+| Returning to the pool | Only when the client leaves between commands (`COM_QUIT` or a closed socket); after an error the connection is closed. `COM_RESET_CONNECTION`, then a check that it left the connection as a new login would be (no transaction, the login's character set, a `sql_mode` that is read safely), then back to the pool, keyed by capabilities, character set and current database. Anything else closes it. A pooled connection is checked before reuse (it answers, and the global `sql_mode` would still let a new login in). `[backend] pool_max_idle` (default 16, 0 = off) and `pool_idle_seconds` (default 60). |
 | Switching tenants | Allowed with a new valid token **only outside a transaction**. Application connection pools (Java, Node, Go) reuse a connection for several tenants, so a switch must be possible. A switch inside a transaction is refused. |
 | Prepared statements after a switch | Rewritten statements carry the old tenant as a literal. On a switch, the proxy marks every mapped statement as stale and prepares it again on the backend when it is next executed. The client keeps its statement ids. |
 | `COM_RESET_CONNECTION` from the client | Clears the statement map and returns to the login binding (unbound, or the tenant from the connection attribute or user mapping). `COM_CHANGE_USER` is not supported. |
@@ -664,7 +664,9 @@ The full list is part of the public API and only changes in a major version.
 **Metrics:** `tg_connections_active`, `tg_connections_total`,
 `tg_statements_total{kind,decision}`, `tg_refusals_total{reason}`,
 `tg_parse_errors_total`, `tg_plan_cache_{hits,misses,entries}`,
-`tg_added_latency_seconds` (histogram), `tg_backend_pool_size{state}`,
+`tg_added_latency_seconds` (histogram), `tg_backend_pool_idle`,
+`tg_backend_connections_opened_total`, `tg_backend_pool_{reused,returned}_total`,
+`tg_backend_pool_closed_total{reason}`,
 `tg_backend_errors_total`, `tg_bind_failures_total{reason}`,
 `tg_tenant_switches_total`, `tg_platform_statements_total{scope,actor}`,
 `tg_shared_writes_total{table}`.

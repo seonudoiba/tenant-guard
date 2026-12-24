@@ -127,6 +127,35 @@ tenant_checks() {
   db -e "SET GLOBAL sql_mode = '$SAVED_MODE'"
   pinned_checks "$tls" "$d2"
   sequence_checks
+  pool_checks
+}
+
+metric() { curl -s http://127.0.0.1:39337/metrics | sed -n "s/^$1 //p"; }
+
+# A client that leaves gives its backend connection, reset, to the next one.
+pool_checks() {
+  local before id1 id2 oid total
+  before=$(metric tg_backend_pool_reused_total)
+  id1=$(echo "SET @__tenant='$T1'; SELECT CONNECTION_ID();" | app)
+  id2=$(echo "SET @__tenant='$T2'; SELECT CONNECTION_ID();" | app)
+  check "pool: the next client reuses the backend connection" "^$id1\$" "$id2"
+  check "pool: counted as reused" "^$((before + 2))\$" "$(metric tg_backend_pool_reused_total)"
+  check "pool: autocommit is back to on" '^1$' \
+    "$(echo "SET @__tenant='$T1'; SET autocommit = 0; SELECT 1;" | app >/dev/null; echo "SET @__tenant='$T1'; SELECT @@autocommit;" | app)"
+  echo "SET @__tenant='$T1'; SET @left_behind = 42; SELECT 1;" | app >/dev/null
+  check "pool: user variables do not reach the next client" '^NULL$' \
+    "$(echo "SET @__tenant='$T2'; SELECT @left_behind;" | app)"
+  oid=$(db -N -e "SELECT MIN(id) FROM app.orders WHERE tenant_id=1")
+  total=$(db -N -e "SELECT total FROM app.orders WHERE id=$oid")
+  echo "SET @__tenant='$T1'; BEGIN; UPDATE orders SET total = total + 1000 WHERE id = $oid;" | app >/dev/null
+  # The next client gets the same connection: had the reset not rolled back,
+  # its COMMIT would keep the change.
+  echo "SET @__tenant='$T1'; COMMIT;" | app >/dev/null
+  check "pool: an open transaction is rolled back when the client leaves" "^$total\$" \
+    "$(db -N -e "SELECT total FROM app.orders WHERE id=$oid")"
+  check "pool: the next client is not bound to the last one's tenant" 'no tenant is bound' \
+    "$(echo "SELECT COUNT(*) FROM orders;" | app)"
+  check "pool: no reset failed" '^0$' "$(metric 'tg_backend_pool_closed_total{reason="reset_failed"}')"
 }
 
 # `shop2` is pinned to tenant 2 in the config (user-mapping binding).

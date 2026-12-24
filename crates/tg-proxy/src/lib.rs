@@ -2,9 +2,11 @@
 //! runs every statement through the rewriter and relays results.
 
 mod conn;
+mod pool;
 mod session;
 
 pub use conn::Conn;
+pub use pool::PoolConfig;
 #[cfg(unix)]
 pub use conn::UnixSocket;
 
@@ -34,6 +36,8 @@ pub struct ProxyConfig {
     pub plan_cache_bytes: u64,
     /// TLS to the database.
     pub backend_tls: BackendTls,
+    /// Idle backend connections kept for reuse.
+    pub pool: PoolConfig,
 }
 
 /// Settings a config reload replaces.
@@ -125,6 +129,7 @@ pub struct Shared {
     reloads_ok: AtomicU64,
     reloads_failed: AtomicU64,
     next_conn: AtomicU32,
+    pool: pool::Pool,
     /// From the backend's greeting, read at startup.
     backend_caps: u32,
     server_version: String,
@@ -149,6 +154,7 @@ impl Shared {
         );
         let plan_cache = PlanCache::new(cfg.plan_cache_bytes);
         Ok(Shared {
+            pool: pool::Pool::new(cfg.pool),
             live: RwLock::new(Arc::new(Live { policy, plan_cache, generation: 1 })),
             reloads_ok: AtomicU64::new(0),
             reloads_failed: AtomicU64::new(0),
@@ -217,7 +223,28 @@ impl Shared {
             g(&self.reloads_failed),
             live.generation
         ));
+        out.push_str(&self.pool.prometheus());
         out
+    }
+
+    /// Closes idle backend connections as they pass the pool's idle timeout.
+    /// Runs until the process ends; start it once.
+    pub fn spawn_pool_reaper(self: &Arc<Self>) {
+        if !self.pool.enabled() {
+            return;
+        }
+        let shared = Arc::downgrade(self);
+        let every = (self.pool.idle_timeout() / 4).max(std::time::Duration::from_secs(1));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                let Some(shared) = shared.upgrade() else { return };
+                for b in shared.pool.take_expired() {
+                    pool::close(b).await;
+                }
+            }
+        });
     }
 }
 

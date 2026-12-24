@@ -2,7 +2,8 @@
 //! result relaying.
 //!
 //! Each client connection owns one backend connection for its whole life, because
-//! transactions, variables and prepared statements belong to the connection.
+//! transactions, variables and prepared statements belong to the connection. A
+//! client that leaves between commands gives it back, reset, to the pool (pool.rs).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,19 +12,20 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tg_observe::{AuditEvent, Counters, now_ms};
 use tg_policy::{Binding, Mode, Tenant, TenantId, TokenError, mode::schema_of, token};
 use tg_protocol::consts::{UTF8MB4_GENERAL_CI, cap, com, status};
-use tg_protocol::handshake::{BackendLogin, accept_client, connect_backend, finish_accept};
+use tg_protocol::handshake::{BackendInfo, BackendLogin, accept_client, connect_backend, finish_accept};
 use tg_protocol::response::{FirstPacket, classify_first, err_packet, ok_packet, status_of, uses_eof};
 use tg_protocol::stmt::{
     ParamValue, execute_types, parse_execute_params, parse_prepare_ok, set_statement_id, statement_id, with_types,
 };
 use tg_protocol::tls::Stream;
 use tg_protocol::{Packet, PacketStream, ProtocolError};
+use tg_protocol::client::quote;
 use tg_sql::{Analysis, CacheResult, Context, Outcome, Reason, Refusal, StatementKind};
 use tokio::net::TcpStream;
+use tracing::debug;
 
+use crate::pool::{self, Backend, Io, Key};
 use crate::{Conn, Live, ProxyError, Shared};
-
-type Io = PacketStream<Stream<Conn>>;
 type R<T> = Result<T, ProxyError>;
 
 /// A tenant id no real tenant has; used to analyze statements before binding.
@@ -61,6 +63,8 @@ struct Session<'a> {
     caps: u32,
     client: Io,
     backend: Io,
+    /// What the pool needs to take the backend connection back.
+    backend_meta: (BackendInfo, Key, Vec<Option<String>>),
     binding: Option<Binding>,
     /// The binding made at login (a pinned user or the `tg_tenant` connection
     /// attribute), restored by COM_RESET_CONNECTION.
@@ -115,49 +119,22 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
         }
     }
 
-    let backend_stream = match TcpStream::connect(&cfg.backend_addr).await {
-        Ok(s) => s,
-        Err(source) => {
-            Counters::inc(&shared.counters.backend_errors);
-            let msg = "tenant-guard: backend unavailable";
-            client.write_flush(accepted.next_seq, &err_packet(2003, "HY000", msg)).await?;
-            return Err(ProxyError::Backend { addr: cfg.backend_addr.clone(), source });
-        }
-    };
-    let _ = backend_stream.set_nodelay(true);
-    let mut backend = PacketStream::new(Stream::Plain(Conn::Tcp(backend_stream)), cfg.max_packet);
-    let mut attrs = vec![("_client_name".to_owned(), "tenant-guard".to_owned())];
-    attrs.push(("tg_conn".to_owned(), conn_id.to_string()));
-    let login = BackendLogin {
-        user: &cfg.backend_user,
-        password: &cfg.backend_password,
-        database: database.as_deref(),
-        capabilities: accepted.capabilities,
-        charset: if accepted.handshake.charset == 0 { UTF8MB4_GENERAL_CI } else { accepted.handshake.charset },
-        attrs,
-        tls: Some(&cfg.backend_tls),
-    };
-    let info = match connect_backend(&mut backend, &login).await {
-        Ok(i) => i,
+    let charset = if accepted.handshake.charset == 0 { UTF8MB4_GENERAL_CI } else { accepted.handshake.charset };
+    let key = Key::new(accepted.capabilities, charset, database.clone());
+    let backend = match acquire(shared, key, accepted.capabilities).await {
+        Ok(b) => b,
         Err(e) => {
             Counters::inc(&shared.counters.backend_errors);
-            let msg = format!("tenant-guard: backend login failed: {e}");
-            client.write_flush(accepted.next_seq, &err_packet(2003, "HY000", &msg)).await?;
-            return Err(e.into());
+            let (code, msg) = match &e {
+                ProxyError::Backend { .. } => (2003, "tenant-guard: backend unavailable".to_owned()),
+                ProxyError::Protocol(p) => (2003, format!("tenant-guard: backend login failed: {p}")),
+                other => (1105, format!("tenant-guard: {other}")),
+            };
+            client.write_flush(accepted.next_seq, &err_packet(code, "HY000", &msg)).await?;
+            return Err(e);
         }
     };
-    if info.status & status::NO_BACKSLASH_ESCAPES != 0 {
-        let msg = "tenant-guard: the server's sql_mode has NO_BACKSLASH_ESCAPES, which tenant-guard does not support";
-        client.write_flush(accepted.next_seq, &err_packet(1105, "HY000", msg)).await?;
-        return Err(ProxyError::NoBackslashEscapes);
-    }
-    // ANSI_QUOTES has no status flag: ask. This also covers a server whose
-    // global sql_mode has it.
-    if let Err(e) = check_sql_mode(&mut backend, accepted.capabilities & info.capabilities).await {
-        let msg = format!("tenant-guard: {e}");
-        client.write_flush(accepted.next_seq, &err_packet(1105, "HY000", &msg)).await?;
-        return Err(e);
-    }
+    let Backend { io: backend, info, key, charset_vars } = backend;
     let pinned = policy.pinned.get(&accepted.handshake.username).cloned();
     let mut s = Session {
         shared,
@@ -167,6 +144,7 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
         caps: accepted.capabilities & info.capabilities,
         client,
         backend,
+        backend_meta: (info.clone(), key, charset_vars),
         binding: pinned.clone(),
         login_binding: pinned.clone(),
         pinned: pinned.map(|b| b.tenant),
@@ -182,11 +160,125 @@ pub async fn run(stream: Conn, conn_id: u32, shared: &Shared) -> R<()> {
     if let Err(r) = s.bind_at_login(attr.as_deref()) {
         let (code, state) = r.reason.mysql_error();
         s.client.write_flush(accepted.next_seq, &err_packet(code, state, &r.to_string())).await?;
-        let _ = s.backend.write_flush(0, &[com::QUIT]).await;
+        s.release().await;
         return Ok(());
     }
     finish_accept(&mut s.client, accepted.next_seq).await?;
-    s.command_loop().await
+    // An error leaves the backend in an unknown state (perhaps mid-result), so
+    // only a session that ended between commands gives its connection back.
+    s.command_loop().await?;
+    s.release().await;
+    Ok(())
+}
+
+/// A backend connection for `key`: an idle one from the pool if it still
+/// answers, otherwise a new login.
+async fn acquire(shared: &Shared, key: Key, caps: u32) -> R<Backend> {
+    let pool = &shared.pool;
+    loop {
+        let mut expired = Vec::new();
+        let found = pool.take(&key, &mut expired);
+        for b in expired {
+            pool::close(b).await;
+        }
+        let Some(mut b) = found else { break };
+        // One round trip: the server may have closed it (wait_timeout, a
+        // restart, KILL), and a new login would be refused if the global
+        // sql_mode now changes how SQL is read, so a reused one is too.
+        if still_usable(&mut b, caps).await {
+            Counters::inc(&pool.stats.reused);
+            return Ok(b);
+        }
+        Counters::inc(&pool.stats.closed_unusable);
+        pool::close(b).await;
+    }
+    open_backend(shared, key, caps).await
+}
+
+/// Logs in to the backend for a client with these capabilities.
+async fn open_backend(shared: &Shared, key: Key, caps: u32) -> R<Backend> {
+    let cfg = &shared.cfg;
+    let stream = TcpStream::connect(&cfg.backend_addr)
+        .await
+        .map_err(|source| ProxyError::Backend { addr: cfg.backend_addr.clone(), source })?;
+    let _ = stream.set_nodelay(true);
+    let mut io = PacketStream::new(Stream::Plain(Conn::Tcp(stream)), cfg.max_packet);
+    let login = BackendLogin {
+        user: &cfg.backend_user,
+        password: &cfg.backend_password,
+        database: key.database.as_deref(),
+        capabilities: caps,
+        charset: key.charset,
+        attrs: vec![("_client_name".to_owned(), "tenant-guard".to_owned())],
+        tls: Some(&cfg.backend_tls),
+    };
+    let info = connect_backend(&mut io, &login).await?;
+    Counters::inc(&shared.pool.stats.opened);
+    if info.status & status::NO_BACKSLASH_ESCAPES != 0 {
+        return Err(ProxyError::NoBackslashEscapes);
+    }
+    // ANSI_QUOTES has no status flag: ask. This also covers a server whose
+    // global sql_mode has it.
+    let (charset_vars, _) = session_vars(&mut io, caps & info.capabilities).await?;
+    Ok(Backend { io, info, key, charset_vars })
+}
+
+/// Checks the session's sql_mode, and returns its character set variables (so a
+/// reset can be checked against a fresh login) and current database.
+async fn session_vars(backend: &mut Io, caps: u32) -> R<(Vec<Option<String>>, Option<String>)> {
+    let rows = tg_protocol::client::query(
+        backend,
+        caps,
+        "SELECT @@SESSION.sql_mode, @@character_set_client, @@character_set_results, @@collation_connection, DATABASE()",
+    )
+    .await?;
+    let mut row = rows.into_iter().next().unwrap_or_default();
+    row.resize(5, None);
+    if let Some(m) = tg_sql::lexical_sql_mode(row[0].as_deref().unwrap_or_default()) {
+        return Err(ProxyError::LexicalSqlMode(m));
+    }
+    let database = row.pop().flatten();
+    Ok((row.drain(1..).collect(), database))
+}
+
+/// COM_RESET_CONNECTION, then checks that the connection is as a new login
+/// would be. Returns its current database (a USE survives the reset).
+async fn reset_for_pool(b: &mut Backend, caps: u32) -> R<Option<String>> {
+    b.io.write_flush(0, &[com::RESET_CONNECTION]).await?;
+    let p = b.io.read().await?;
+    let status = status_of(&p).filter(|_| p.is_ok()).ok_or(ProtocolError::Malformed("COM_RESET_CONNECTION reply"))?;
+    if status & (status::IN_TRANS | status::NO_BACKSLASH_ESCAPES) != 0 {
+        return Err(ProtocolError::Malformed("status after COM_RESET_CONNECTION").into());
+    }
+    let (mut charset_vars, mut database) = session_vars(&mut b.io, caps).await?;
+    if charset_vars != b.charset_vars {
+        // MySQL's reset sets the character set to the server's default, not to
+        // the one the login asked for: set the login's again, then check.
+        if let [Some(client), _, Some(collation)] = b.charset_vars.as_slice() {
+            let sql = format!("SET NAMES {} COLLATE {}", quote(client), quote(collation));
+            tg_protocol::client::query(&mut b.io, caps, &sql).await?;
+            (charset_vars, database) = session_vars(&mut b.io, caps).await?;
+        }
+        if charset_vars != b.charset_vars {
+            return Err(ProtocolError::Unsupported("the reset changed the character set".into()).into());
+        }
+    }
+    // The next session starts from the reset's status (autocommit as the
+    // server's default has it).
+    b.info.status = status;
+    Ok(database)
+}
+
+/// An idle pooled connection answers, and the server's global sql_mode would
+/// still let a new login in.
+async fn still_usable(b: &mut Backend, caps: u32) -> bool {
+    match tg_protocol::client::query(&mut b.io, caps & b.info.capabilities, "SELECT @@GLOBAL.sql_mode").await {
+        Ok(rows) => {
+            let mode = rows.first().and_then(|r| r.first()).cloned().flatten().unwrap_or_default();
+            tg_sql::lexical_sql_mode(&mode).is_none()
+        }
+        Err(_) => false,
+    }
 }
 
 /// The connection attribute that carries a token (connection-attribute binding).
@@ -203,6 +295,33 @@ async fn check_sql_mode(backend: &mut Io, caps: u32) -> R<()> {
 }
 
 impl Session<'_> {
+    /// The client has left between commands: resets the backend connection and
+    /// gives it to the pool, or closes it if the reset does not leave it as a
+    /// fresh login would be.
+    async fn release(self) {
+        let Session { shared, conn_id, caps, backend: io, backend_meta: (info, mut key, charset_vars), .. } = self;
+        let pool = &shared.pool;
+        let mut b = Backend { io, info, key: key.clone(), charset_vars };
+        if !pool.enabled() {
+            pool::close(b).await;
+            return;
+        }
+        match reset_for_pool(&mut b, caps).await {
+            Ok(database) => {
+                key.database = database;
+                b.key = key;
+                for old in pool.put(b) {
+                    pool::close(old).await;
+                }
+            }
+            Err(e) => {
+                debug!(conn = conn_id, error = %e, "backend connection not pooled");
+                Counters::inc(&pool.stats.closed_reset_failed);
+                pool::close(b).await;
+            }
+        }
+    }
+
     /// The current database's mode: for binds, and the floor for statements.
     fn mode(&self) -> Mode {
         self.live.policy.modes.for_db(self.current_db.as_deref())
@@ -225,10 +344,8 @@ impl Session<'_> {
             }
             let Some(cmd) = p.first() else { return Ok(()) };
             match cmd {
-                com::QUIT => {
-                    let _ = self.backend.write_flush(0, &[com::QUIT]).await;
-                    return Ok(());
-                }
+                // The backend connection stays open for the pool (see release).
+                com::QUIT => return Ok(()),
                 com::QUERY => self.on_query(p).await?,
                 com::STMT_PREPARE => self.on_prepare(p).await?,
                 com::STMT_EXECUTE => self.on_execute(p).await?,
