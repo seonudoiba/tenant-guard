@@ -11,7 +11,9 @@ ROOT="$HERE/../.."
 WORK="$(mktemp -d)"
 TG="$ROOT/target/release/tenant-guard"
 [ -x "$TG" ] || TG="$TG.exe"
-PHP_EXT="$(dirname "$(command -v php)")/ext"
+# mysqli: built in on Linux packages, a DLL next to php.exe on Windows.
+PHP=(php)
+php -m | grep -qix mysqli || PHP+=(-d extension_dir="$(dirname "$(command -v php)")/ext" -d extension=mysqli -d extension=openssl)
 . "$HERE/backend.sh"
 
 echo "backend: $TG_BACKEND ($DB_CONTAINER)"
@@ -44,7 +46,7 @@ C="$WORK/tenant-guard.toml"
 echo "TLS from a standard client (openssl s_client -starttls mysql):"
 openssl s_client -starttls mysql -connect 127.0.0.1:33307 -CAfile "$WORK/secrets/test-ca.pem" \
   -verify_return_error </dev/null 2>/dev/null | grep -E "^(Protocol|Negotiated TLS|Verify return code|    Cipher)" | sed 's/^ */  /' || true
-TG_BACKEND="$TG_BACKEND" php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/test.php" \
+TG_BACKEND="$TG_BACKEND" "${PHP[@]}" "$HERE/test.php" \
   "$("$TG" -c "$C" token sign --tenant 1 --actor user:7)" \
   "$("$TG" -c "$C" token sign --tenant 2)" \
   "$("$TG" -c "$C" token sign --tenant '*:ro' --actor job:report)" \
@@ -56,7 +58,7 @@ echo
 echo "Isolation with generated statements (isolation.php):"
 db < "$HERE/seed.sql"
 iso=0
-php -d extension_dir="$PHP_EXT" -d extension=mysqli -d extension=openssl "$HERE/isolation.php" \
+"${PHP[@]}" "$HERE/isolation.php" \
   "$("$TG" -c "$C" token sign --tenant 1 --actor fuzz)" "$WORK/secrets/test-ca.pem" "$DB_PORT" || iso=$?
 
 echo

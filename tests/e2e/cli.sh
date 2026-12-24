@@ -38,7 +38,7 @@ sed -e "s/127.0.0.1:33306/127.0.0.1:$DB_PORT/" \
   -e 's/33307/33337/' -e 's/39307/39337/' -e 's/audit.jsonl/audit-cli.jsonl/' \
   -e 's|^\[token\]|[frontend]\nrsa_private_key = "secrets/rsa.pem"\n\n[token]|' \
   "$HERE/tenant-guard.toml.in" > "$WORK/tenant-guard.toml"
-if [ "$HOST" != "host.docker.internal" ]; then sed -i "s/127.0.0.1:33337/0.0.0.0:33337/" "$WORK/tenant-guard.toml"; fi
+if [ "$HOST" != "host.docker.internal" ] || [ "$(uname -s)" = Linux ]; then sed -i "s/127.0.0.1:33337/0.0.0.0:33337/" "$WORK/tenant-guard.toml"; fi
 SAVED_MODE=$(db -N -e "SELECT @@GLOBAL.sql_mode")
 "$TG" -c "$WORK/tenant-guard.toml" run > "$WORK/proxy.log" 2>&1 &
 PID=$!

@@ -21,12 +21,15 @@ winpath() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$
 # Runs the database's own client as root inside its container.
 db() { docker exec -i "$DB_CONTAINER" "$DB_CLIENT" "$@"; }
 
+# Docker Desktop gives containers host.docker.internal; on Linux, map it to the host.
+ADD_HOST=$([ "$(uname -s)" = Linux ] && echo --add-host=host.docker.internal:host-gateway)
+
 # Starts the container unless it is running, and waits until it serves queries.
 start_db() {
   docker ps --format '{{.Names}}' | grep -qx "$DB_CONTAINER" && return 0
   case "$DB_KIND" in
     mysql)
-      docker run -d --name "$DB_CONTAINER" -p "127.0.0.1:$DB_PORT:3306" -e MYSQL_ALLOW_EMPTY_PASSWORD=1 "$DB_IMAGE" >/dev/null ;;
+      docker run -d --name "$DB_CONTAINER" $ADD_HOST -p "127.0.0.1:$DB_PORT:3306" -e MYSQL_ALLOW_EMPTY_PASSWORD=1 "$DB_IMAGE" >/dev/null ;;
     mariadb)
       local tls="$ROOT/target/e2e/mariadb-tls"
       mkdir -p "$tls"
@@ -37,9 +40,10 @@ start_db() {
           && openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server-key.pem -out server.csr 2>/dev/null \
           && printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' > server.ext \
           && openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 365 \
-               -extfile server.ext -out server-cert.pem 2>/dev/null)
+               -extfile server.ext -out server-cert.pem 2>/dev/null \
+          && chmod 644 ./*.pem)
       fi
-      MSYS_NO_PATHCONV=1 docker run -d --name tg-test-mariadb -p 127.0.0.1:33316:3306 \
+      MSYS_NO_PATHCONV=1 docker run -d --name tg-test-mariadb $ADD_HOST -p 127.0.0.1:33316:3306 \
         -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 -v "$(winpath "$tls"):/etc/mysql/tls:ro" "$DB_IMAGE" \
         --ssl-ca=/etc/mysql/tls/ca.pem --ssl-cert=/etc/mysql/tls/server-cert.pem \
         --ssl-key=/etc/mysql/tls/server-key.pem >/dev/null ;;

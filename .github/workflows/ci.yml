@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Rust tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Unit, snapshot (insta fails on any change in CI), corpus and property tests.
+      - run: cargo test --workspace --locked
+      # Lints are warnings in Cargo.toml; this shows them without failing the build.
+      - run: cargo clippy --workspace --all-targets --locked
+
+  e2e:
+    name: E2E (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # tests/e2e/backend.sh: MySQL 8.0, MySQL 8.4 LTS, MariaDB 11.4.
+        backend: [mysql, mysql84, mariadb]
+    env:
+      TG_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: mysqli, openssl
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: cargo build --release --locked -p tenant-guard
+      # The database in Docker, the proxy, PHP mysqli (test.php, isolation.php),
+      # Node mysql2 (binding, reload, modes) and the mysql / mariadb
+      # command-line clients (cli.sh).
+      - run: bash tests/e2e/run.sh
+      - name: Database log
+        if: failure()
+        run: |
+          . tests/e2e/backend.sh
+          docker logs "$DB_CONTAINER" 2>&1 | tail -100

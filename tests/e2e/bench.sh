@@ -10,7 +10,9 @@ N="${1:-3000}"
 WORK="$(mktemp -d)"
 TG="$ROOT/target/release/tenant-guard"
 [ -x "$TG" ] || TG="$TG.exe"
-PHP=(php -d extension_dir="$(dirname "$(command -v php)")/ext" -d extension=mysqli)
+# mysqli: built in on Linux packages, a DLL next to php.exe on Windows.
+PHP=(php)
+php -m | grep -qix mysqli || PHP+=(-d extension_dir="$(dirname "$(command -v php)")/ext" -d extension=mysqli -d extension=openssl)
 . "$HERE/backend.sh"
 export TG_BACKEND
 
