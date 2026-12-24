@@ -2,7 +2,7 @@
 # Added latency: the same statements directly against the database and through
 # tenant-guard, with and without the plan cache. TG_BACKEND=mariadb measures
 # MariaDB instead of MySQL (backend.sh). Test-only credentials.
-# Usage: [TG_BACKEND=mariadb] tests/e2e/bench.sh [iterations]      (default 3000)
+# Usage: [TG_BACKEND=mysql84|mariadb] tests/e2e/bench.sh [iterations]      (default 3000)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
@@ -17,7 +17,7 @@ export TG_BACKEND
 echo "backend: $TG_BACKEND ($DB_CONTAINER)" >&2
 start_db
 db < "$HERE/schema.sql"
-if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+if [ "$DB_KIND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 # 500 orders for tenant 1, two lines each. (The CTE sits in a derived table,
 # which MySQL and MariaDB both accept after INSERT.)

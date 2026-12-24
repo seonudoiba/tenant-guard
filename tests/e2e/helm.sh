@@ -15,7 +15,7 @@
 # Uses the image tenant-guard:test (tests/e2e/docker.sh builds it) and, as the
 # application in the sidecar test, mariadb:11.4 for its client.
 # Test-only credentials; nothing here is used outside this test.
-# Usage: [TG_BACKEND=mariadb] [TG_IMAGE=tenant-guard:test] tests/e2e/helm.sh
+# Usage: [TG_BACKEND=mysql84|mariadb] [TG_IMAGE=tenant-guard:test] tests/e2e/helm.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -35,7 +35,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "no image $IMAGE: run te
 echo "backend: $TG_BACKEND ($DB_CONTAINER); image: $IMAGE; cluster: $K3S_IMAGE"
 start_db
 db < "$HERE/schema.sql"
-if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+if [ "$DB_KIND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 DB_IP=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$DB_CONTAINER")
 
@@ -142,7 +142,7 @@ check "the service account token is not mounted" false "$(kc get pod -l app.kube
 POD=$(kc get pods -l app.kubernetes.io/instance=tg -o jsonpath='{.items[0].metadata.name}')
 has "check-config in the pod (TENANT_GUARD_CONFIG)" '^configuration OK' "$(kc exec "$POD" -- tenant-guard check-config 2>&1)"
 
-case "$TG_BACKEND" in
+case "$DB_KIND" in
   mysql) TLS="--ssl-mode=REQUIRED" ;;
   mariadb) TLS="--ssl --disable-ssl-verify-server-cert" ;;
 esac

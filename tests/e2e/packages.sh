@@ -10,7 +10,7 @@
 # database on the host as host.docker.internal (Docker Desktop; on Linux set
 # TG_DOCKER_HOST).
 # Test-only credentials; nothing here is used outside this test.
-# Usage: [TG_BACKEND=mariadb] [TG_SKIP_BUILD=1] tests/e2e/packages.sh
+# Usage: [TG_BACKEND=mysql84|mariadb] [TG_SKIP_BUILD=1] tests/e2e/packages.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -38,7 +38,7 @@ done
 echo "backend: $TG_BACKEND ($DB_CONTAINER)"
 start_db
 db < "$HERE/schema.sql"
-if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+if [ "$DB_KIND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 d1=$(db -N -e "SELECT COUNT(*) FROM app.orders WHERE tenant_id=1")
 
@@ -49,7 +49,7 @@ printf 'tg-backend-test' > "$WORK/etc/secrets/backend.pass"
 "$HERE/certs.sh" "$WORK/etc" >/dev/null 2>&1
 HASH=$(php -r 'echo "*".strtoupper(sha1(sha1("legacy-test-pw", true)));')
 docker cp "$(winpath "$WORK/etc/secrets/test-ca.pem")" "$DB_CONTAINER:/tmp/tg-ca.pem" >/dev/null
-case "$TG_BACKEND" in
+case "$DB_KIND" in
   mysql) VERIFIED="--ssl-mode=VERIFY_IDENTITY --ssl-ca=/tmp/tg-ca.pem" ;;
   mariadb) VERIFIED="--ssl --ssl-ca=/tmp/tg-ca.pem --ssl-verify-server-cert" ;;
 esac

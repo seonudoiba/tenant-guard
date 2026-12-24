@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end test with command-line clients: the mysql client (libmysqlclient)
-# from the tg-test-mysql container and the mariadb client (MariaDB Connector/C)
+# from the backend's container on a MySQL backend (else tg-test-mysql) and the mariadb client (MariaDB Connector/C)
 # from tg-test-mariadb, each one whose container is running. Covers logins (full
 # authentication over TLS and with RSA, the fast path, native fallback), tenant
 # isolation and the sql_mode guards. The backend is chosen by TG_BACKEND (see
@@ -8,7 +8,7 @@
 # (Docker Desktop; on Linux set TG_CLI_HOST to an address of the host the
 # containers can reach).
 # Test-only credentials; nothing here is used outside this test.
-# Usage: [TG_BACKEND=mariadb] tests/e2e/cli.sh    (after run.sh has started the database)
+# Usage: [TG_BACKEND=mysql84|mariadb] tests/e2e/cli.sh    (after run.sh has started the database)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
@@ -18,6 +18,9 @@ TG="$ROOT/target/release/tenant-guard"
 [ -x "$TG" ] || TG="$TG.exe"
 HOST="${TG_CLI_HOST:-host.docker.internal}"
 running() { docker ps --format '{{.Names}}' | grep -qx "$1"; }
+# The container whose mysql client is used: the backend's own on a MySQL
+# backend, so an 8.4 run uses the 8.4 client; otherwise tg-test-mysql.
+MYSQL_CLI=$([ "$DB_KIND" = mysql ] && echo "$DB_CONTAINER" || echo tg-test-mysql)
 
 db < "$HERE/seed.sql"
 mkdir -p "$WORK/secrets"
@@ -42,7 +45,7 @@ PID=$!
 cleanup() {
   kill $PID 2>/dev/null
   db -e "SET GLOBAL sql_mode = '$SAVED_MODE'"
-  for c in tg-test-mysql tg-test-mariadb; do
+  for c in $MYSQL_CLI tg-test-mariadb; do
     running $c && MSYS_NO_PATHCONV=1 docker exec $c rm -f /tmp/tg-ca.pem /tmp/tg-rsa-pub.pem
   done
 }
@@ -146,7 +149,7 @@ pinned_checks() {
 # MariaDB sequences (order_seq is listed in the registry, unlisted_seq is not;
 # invoice_seq is per tenant: invoice_seq_1 starts at 1001, invoice_seq_2 at 2001).
 sequence_checks() {
-  if [ "$TG_BACKEND" != mariadb ]; then
+  if [ "$DB_KIND" != mariadb ]; then
     check "NEXTVAL refused on a MySQL backend (it would call a stored function)" 'not MariaDB' \
       "$(echo "SET @__tenant='$T1'; SELECT NEXTVAL(order_seq);" | app)"
     return
@@ -187,18 +190,18 @@ check "registry check: no errors on the test schema" '^0 error\(s\)' "$CHECK"
 check "registry check: exits 0 without errors" '^0$' "$CHECK_EXIT"
 check "registry check: a shared table with tenant_id is an error" 'error +shared_has_tenant_column +app\.sessions' "$DRIFT"
 check "registry check: exits 1 on an error" '^1$' "$DRIFT_EXIT"
-if [ "$TG_BACKEND" = mariadb ]; then
+if [ "$DB_KIND" = mariadb ]; then
   check "registry draft: invoice_seq is per tenant, and tenant 3 has none" \
     '# "invoice_seq",.*2 found \(invoice_seq_1, invoice_seq_2\); missing for tenant\(s\) 3$' "$DRAFT"
 fi
 
-if running tg-test-mysql; then
-  echo "mysql client: $(docker exec tg-test-mysql mysql --version)"
+if running "$MYSQL_CLI"; then
+  echo "mysql client: $(docker exec "$MYSQL_CLI" mysql --version)"
   CLIENT=mysql
-  docker cp "$(winpath "$WORK/secrets/test-ca.pem")" tg-test-mysql:/tmp/tg-ca.pem >/dev/null
-  docker cp "$(winpath "$WORK/secrets/rsa-pub.pem")" tg-test-mysql:/tmp/tg-rsa-pub.pem >/dev/null
+  docker cp "$(winpath "$WORK/secrets/test-ca.pem")" "$MYSQL_CLI":/tmp/tg-ca.pem >/dev/null
+  docker cp "$(winpath "$WORK/secrets/rsa-pub.pem")" "$MYSQL_CLI":/tmp/tg-rsa-pub.pem >/dev/null
   cl() { local u=$1 p=$2; shift 2
-    docker exec -i tg-test-mysql mysql -h "$HOST" -P 33337 -N -u"$u" -p"$p" "$@" 2>&1 | grep -v "Using a password"; }
+    docker exec -i "$MYSQL_CLI" mysql -h "$HOST" -P 33337 -N -u"$u" -p"$p" "$@" 2>&1 | grep -v "Using a password"; }
   verified="--ssl-mode=VERIFY_IDENTITY --ssl-ca=/tmp/tg-ca.pem"
   o=$(echo "status" | cl app app-test-pw $verified)
   check "verified TLS, salted user: full authentication" 'Cipher in use is TLS_' "$o"

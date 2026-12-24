@@ -7,7 +7,7 @@
 # "required"), tenant isolation, the socket file's mode, a stale socket left by a
 # killed proxy, a socket still in use, and removal on SIGTERM.
 # Test-only credentials; nothing here is used outside this test.
-# Usage: [TG_BACKEND=mariadb] tests/e2e/socket.sh
+# Usage: [TG_BACKEND=mysql84|mariadb] tests/e2e/socket.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
@@ -21,7 +21,7 @@ SOCK="$D/tg.sock"
 echo "backend: $TG_BACKEND ($DB_CONTAINER)"
 start_db
 db < "$HERE/schema.sql"
-if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+if [ "$DB_KIND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 
 mkdir -p "$WORK/secrets"
@@ -61,7 +61,7 @@ q() { # user password sql...
 # Without TLS, so the socket itself is what makes the connection secure. (The
 # mariadb client asks for TLS even on a socket unless told not to; the proxy
 # offers it there too.)
-case "$TG_BACKEND" in
+case "$DB_KIND" in
   mysql) NO_TLS=--ssl-mode=DISABLED ;;
   mariadb) NO_TLS=--skip-ssl ;;
 esac
@@ -86,7 +86,7 @@ METRICS=$(in_db bash -c 'exec 3<>/dev/tcp/127.0.0.1/39307; printf "GET /metrics 
 check "metrics count the socket login" "1" "$(echo "$METRICS" | grep -c 'tg_logins_total{method="sha2_full_socket"} 1')"
 check "and no TLS connection" "1" "$(echo "$METRICS" | grep -c '^tg_connections_tls_total 0')"
 [ "$(echo "$METRICS" | grep -c 'sha2_full_socket"} 1')" = 1 ] || echo "$METRICS" | grep -E 'tg_logins|tls_total|HTTP' | sed 's/^/        /'
-WITH_TLS=$([ "$TG_BACKEND" = mysql ] && echo --ssl-mode=REQUIRED || echo --ssl)
+WITH_TLS=$([ "$DB_KIND" = mysql ] && echo --ssl-mode=REQUIRED || echo --ssl)
 check "a client may still ask for TLS on the socket" "1" "$(NO_TLS=$WITH_TLS q app app-test-pw "SELECT 1")"
 METRICS=$(in_db bash -c 'exec 3<>/dev/tcp/127.0.0.1/39307; printf "GET /metrics HTTP/1.0\r\n\r\n" >&3; cat <&3')
 check "and the proxy counts it as TLS" "1" "$(echo "$METRICS" | grep -c '^tg_connections_tls_total 1')"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test: a real database in Docker, the proxy, and PHP mysqli as the
-# client. TG_BACKEND=mariadb tests against MariaDB instead of MySQL (backend.sh).
+# client. TG_BACKEND=mysql84 tests against MySQL 8.4 and TG_BACKEND=mariadb against
+# MariaDB, instead of MySQL 8.0 (backend.sh).
 # Test-only credentials; nothing here is used outside this test.
 # Then runs cli.sh, the same kind of checks with the mysql command-line client.
 # Usage: tests/e2e/run.sh            (needs docker, php with mysqli, a release build)
@@ -16,7 +17,7 @@ PHP_EXT="$(dirname "$(command -v php)")/ext"
 echo "backend: $TG_BACKEND ($DB_CONTAINER)"
 start_db
 db < "$HERE/schema.sql"
-if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+if [ "$DB_KIND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 
 mkdir -p "$WORK/secrets"

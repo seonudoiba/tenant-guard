@@ -9,7 +9,7 @@
 # on the host as host.docker.internal (Docker Desktop; on Linux set
 # TG_DOCKER_HOST to an address of the host the containers can reach).
 # Test-only credentials; nothing here is used outside this test.
-# Usage: [TG_BACKEND=mariadb] [TG_SKIP_BUILD=1] [CARGO_BUILD_JOBS=n] tests/e2e/docker.sh
+# Usage: [TG_BACKEND=mysql84|mariadb] [TG_SKIP_BUILD=1] [CARGO_BUILD_JOBS=n] tests/e2e/docker.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -28,7 +28,7 @@ fi
 echo "backend: $TG_BACKEND ($DB_CONTAINER); image: $IMAGE ($(docker image inspect -f '{{.Size}}' "$IMAGE" | awk '{printf "%.1f MB", $1/1e6}'))"
 start_db
 db < "$HERE/schema.sql"
-if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+if [ "$DB_KIND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 
 mkdir -p "$WORK/secrets"
@@ -86,7 +86,7 @@ check "tenant-guard health from docker exec" ok "$(docker exec "$NAME" tenant-gu
 check "the admin endpoint is published" ok "$(curl -s http://127.0.0.1:$ADMIN/healthz)"
 
 docker cp "$(winpath "$WORK/secrets/test-ca.pem")" "$DB_CONTAINER:/tmp/tg-ca.pem" >/dev/null
-case "$TG_BACKEND" in
+case "$DB_KIND" in
   mysql) VERIFIED="--ssl-mode=VERIFY_IDENTITY --ssl-ca=/tmp/tg-ca.pem" ;;
   mariadb) VERIFIED="--ssl --ssl-ca=/tmp/tg-ca.pem --ssl-verify-server-cert" ;;
 esac

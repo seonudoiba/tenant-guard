@@ -10,7 +10,7 @@
 # and stop. The proxy reaches the database on the host as host.docker.internal
 # (Docker Desktop; on Linux set TG_DOCKER_HOST).
 # Test-only credentials; nothing here is used outside this test.
-# Usage: [TG_BACKEND=mariadb] tests/e2e/systemd.sh
+# Usage: [TG_BACKEND=mysql84|mariadb] tests/e2e/systemd.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -28,7 +28,7 @@ docker build -q -t tg-test-systemd -f "$(winpath "$HERE/systemd-debian.Dockerfil
 echo "backend: $TG_BACKEND ($DB_CONTAINER)"
 start_db
 db < "$HERE/schema.sql"
-if [ "$TG_BACKEND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
+if [ "$DB_KIND" = mariadb ]; then db < "$HERE/schema-mariadb.sql"; fi
 db < "$HERE/seed.sql"
 
 mkdir -p "$WORK/etc/secrets"
@@ -97,7 +97,7 @@ check "the socket is in /run/tenant-guard, group tenant-guard, mode 660" "srw-rw
   "$(inc stat -c '%A %G' /run/tenant-guard/mysqld.sock)"
 
 docker cp "$(winpath "$WORK/etc/secrets/test-ca.pem")" "$DB_CONTAINER:/tmp/tg-ca.pem" >/dev/null
-case "$TG_BACKEND" in
+case "$DB_KIND" in
   mysql) VERIFIED="--ssl-mode=VERIFY_IDENTITY --ssl-ca=/tmp/tg-ca.pem" ;;
   mariadb) VERIFIED="--ssl --ssl-ca=/tmp/tg-ca.pem --ssl-verify-server-cert" ;;
 esac
