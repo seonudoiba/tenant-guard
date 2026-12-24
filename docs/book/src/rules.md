@@ -77,7 +77,10 @@ rows.
 | Statement | Result |
 |---|---|
 | `SET NAMES`, `SET autocommit`, session variables, `SET SESSION sql_mode = '…'` | Pass, except `sql_mode` values that change how SQL is read |
-| `SET GLOBAL …` | Refused: `forbidden_statement` |
+| `SET sql_mode = CONCAT(REPLACE(@@sql_mode, …), …)` (Rails does this at connect) | Passes; the proxy then reads `@@SESSION.sql_mode` back, and ends the session with an error if the new mode changes how SQL is read |
+| `SET sql_mode = 4` (a number is a bit mask) | Refused: `forbidden_statement` |
+| `SET [SESSION] TRANSACTION ISOLATION LEVEL …` (Django does this at connect) | Pass |
+| `SET GLOBAL …`, `SET GLOBAL TRANSACTION …` | Refused: `forbidden_statement` |
 | `START TRANSACTION`, `COMMIT`, `ROLLBACK`, savepoints | Pass |
 | `USE app` | Passes for a guarded database; `USE other_db` is refused (`foreign_schema`) |
 | `SHOW VARIABLES`, `SHOW STATUS`, `SHOW COLLATION`, `SHOW CHARACTER SET` | Pass |

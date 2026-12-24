@@ -31,6 +31,12 @@ SELECT * FROM orders WHERE id IN (SELECT archive_row(id) FROM invoices)
 SELECT LOAD_FILE('/etc/passwd')
   => PASS
 
+SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED
+  => PASS
+
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  => PASS
+
 ## *:ro
 
 SELECT * FROM orders
@@ -59,3 +65,9 @@ SELECT * FROM orders WHERE id IN (SELECT archive_row(id) FROM invoices)
 
 SELECT LOAD_FILE('/etc/passwd')
   => REFUSE unknown_function: `LOAD_FILE` is not a built-in function
+
+SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED
+  => REFUSE forbidden_statement: SET TRANSACTION may change only this session (SET [SESSION] TRANSACTION ...)
+
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  => PASS

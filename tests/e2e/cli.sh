@@ -113,6 +113,15 @@ tenant_checks() {
   done
   check "SET sql_mode='TRADITIONAL' allowed" 'STRICT_ALL_TABLES' \
     "$(echo "SET @__tenant='$T1'; SET sql_mode='TRADITIONAL'; SELECT @@sql_mode;" | app)"
+  # Connection setup that frameworks send before a tenant is bound.
+  check "Rails' connect-time SET sql_mode = CONCAT(REPLACE(@@sql_mode, ...)) runs" 'NO_AUTO_VALUE_ON_ZERO' \
+    "$(echo "SET  @@SESSION.sql_mode = CONCAT(REPLACE(REPLACE(REPLACE(@@sql_mode, 'STRICT_TRANS_TABLES', ''), 'STRICT_ALL_TABLES', ''), 'TRADITIONAL', ''), ',NO_AUTO_VALUE_ON_ZERO'),  @@SESSION.sql_auto_is_null = 0, @@SESSION.wait_timeout = 2147483; SELECT @@sql_mode;" | app)"
+  check "Django's SET SESSION TRANSACTION ISOLATION LEVEL runs" '^READ-COMMITTED$' \
+    "$(echo "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT @@transaction_isolation;" | app)"
+  check "SET GLOBAL TRANSACTION refused" 'forbidden_statement' \
+    "$(echo "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED;" | app)"
+  check "an expression that adds ANSI_QUOTES is caught once it has run" "sql_mode has ANSI_QUOTES" \
+    "$(echo "SET @__tenant='$T1'; SET @@sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES'); $ORACLE_LEAK" | app)"
   check "a * session that changed sql_mode cannot bind a tenant" "sql_mode has ANSI_QUOTES" \
     "$(echo "SET @__tenant='$TALL'; SET sql_mode='ANSI_QUOTES'; SET @__tenant='$T1'; $ORACLE_LEAK" | app)"
   check "a * session that left sql_mode alone can" "^$d1\$" \

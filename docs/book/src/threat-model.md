@@ -77,7 +77,11 @@ statement could look safe to the proxy and do something else on the server. So:
 - **Settings that change how SQL is read are refused.** A session can't set
   `sql_mode` to include `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES`. The same goes
   for modes that include one of them: `ANSI`, and MariaDB's `ORACLE`, `MSSQL`,
-  `DB2`, `POSTGRESQL` and `MAXDB`.
+  `DB2`, `POSTGRESQL` and `MAXDB`. A string is checked before it is sent. A
+  value computed by an expression, such as the one Rails sets at connect, is
+  only known once it has run: after any statement that sets `sql_mode` (also in
+  observe mode, and from a prepared statement), the proxy reads the session's
+  mode back, and ends the session with an error if it has one of these flags.
 - **The server's own `sql_mode` is checked.** The proxy reads the backend
   session's `sql_mode`:
   - when the session starts;

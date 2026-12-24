@@ -213,6 +213,15 @@ fn session_statements() {
         "ROLLBACK",
         "SHOW VARIABLES LIKE 'max_allowed_packet'",
         "USE app",
+        // SET TRANSACTION: sqlparser drops the scope, so it is read from the tokens.
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET LOCAL TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "set session transaction read only",
+        "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET /* scope */ GLOBAL TRANSACTION READ WRITE",
+        "SET /*!GLOBAL*/ TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET @@GLOBAL.transaction_isolation = 'READ-COMMITTED'",
     ]));
 }
 
@@ -229,6 +238,9 @@ fn platform_sessions() {
         "SELECT app.leak() FROM orders",
         "SELECT * FROM orders WHERE id IN (SELECT archive_row(id) FROM invoices)",
         "SELECT LOAD_FILE('/etc/passwd')",
+        // Changing the server's default isolation is a write; this session's is not.
+        "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
     ];
     let mut out = String::from("## *\n\n");
     out.push_str(&run_with(&cases, &Tenant::All, false));
@@ -288,6 +300,12 @@ fn string_escapes_survive_rewriting() {
         "SET sql_mode = @saved",
         "SET NAMES utf8mb4, sql_mode = 'TRADITIONAL'",
         "SET NAMES utf8mb4, sql_mode = 'TRADITIONAL,NO_BACKSLASH_ESCAPES'",
+        // Expressions are allowed: the proxy reads @@SESSION.sql_mode back after
+        // they run. Numbers (a bit mask) and placeholders are not.
+        "SET  @@SESSION.sql_mode = CONCAT(REPLACE(REPLACE(REPLACE(@@sql_mode, 'STRICT_TRANS_TABLES', ''), 'STRICT_ALL_TABLES', ''), 'TRADITIONAL', ''), ',NO_AUTO_VALUE_ON_ZERO'),  @@SESSION.sql_auto_is_null = 0, @@SESSION.wait_timeout = 2147483",
+        "SET sql_mode = 4",
+        "SET sql_mode = ?",
+        "SET GLOBAL sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')",
     ]));
 }
 

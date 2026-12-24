@@ -647,12 +647,44 @@ impl Session<'_> {
                 payload.push(com::QUERY);
                 payload.extend_from_slice(text.as_bytes());
                 self.backend.write_flush(0, &payload).await?;
+                if a.kind == StatementKind::Set && self.watches_sql_mode(&sql) {
+                    return self.relay_set_sql_mode().await;
+                }
                 let ok = self.relay_result().await?;
                 if ok && a.kind == StatementKind::Use {
                     self.current_db = use_target(&sql);
                 }
             }
         }
+        Ok(())
+    }
+
+    /// A statement that may set sql_mode, in a session whose SQL the proxy reads
+    /// (all but `*`, which checks the mode when it binds a tenant).
+    fn watches_sql_mode(&self, sql: &str) -> bool {
+        let all = matches!(self.binding.as_ref().map(|b| &b.tenant), Some(Tenant::All));
+        !all && sql.to_ascii_lowercase().contains("sql_mode")
+    }
+
+    /// Relays the reply to a SET that may have changed sql_mode, after reading
+    /// the session's mode back: an expression's value (Rails sets one at connect)
+    /// is only known once it has run, and observe mode forwards even a refused
+    /// SET. If the new mode changes how SQL is read, the client gets an error
+    /// instead of the OK and the session ends: the proxy can no longer read its
+    /// statements safely.
+    async fn relay_set_sql_mode(&mut self) -> R<()> {
+        let p = self.backend.read().await?;
+        if let Some(s) = status_of(&p) {
+            self.status = s;
+        }
+        if p.is_ok() {
+            if let Err(e) = check_sql_mode(&mut self.backend, self.caps).await {
+                let msg = format!("tenant-guard: {e}");
+                self.client.write_flush(p.seq, &err_packet(1105, "HY000", &msg)).await?;
+                return Err(e);
+            }
+        }
+        self.client.write_flush(p.seq, &p.payload).await?;
         Ok(())
     }
 
@@ -834,7 +866,12 @@ impl Session<'_> {
         set_statement_id(&mut p.payload, 1, st.backend_id)?;
         st.long_data.iter_mut().for_each(|b| *b = false);
         self.backend.write_flush(0, &p.payload).await?;
-        self.relay_result().await?;
+        let ok = self.relay_result().await?;
+        // A prepared SET is not analysed again at each execute: read the mode back.
+        let sets_mode = self.stmts.get(&client_id).is_some_and(|st| self.watches_sql_mode(&st.sql));
+        if ok && sets_mode {
+            check_sql_mode(&mut self.backend, self.caps).await?;
+        }
         Ok(())
     }
 

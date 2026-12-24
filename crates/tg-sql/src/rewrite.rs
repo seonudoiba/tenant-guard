@@ -22,7 +22,8 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
-use sqlparser::tokenizer::Location;
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Location, Token, Tokenizer};
 use tg_policy::{Lookup, Registry, TableKind, Tenant, TenantId};
 
 use crate::functions;
@@ -238,6 +239,20 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
         return Analysis { kind, outcome, tables: vec![] };
     }
 
+    if matches!(&stmt, Statement::Set(Set::SetTransaction { .. }))
+        && !matches!(ctx.tenant, Tenant::All)
+        && !set_transaction_scope_ok(sql)
+    {
+        return Analysis {
+            kind,
+            outcome: Outcome::Refuse(Refusal::new(
+                Reason::ForbiddenStatement,
+                "SET TRANSACTION may change only this session (SET [SESSION] TRANSACTION ...)",
+            )),
+            tables: vec![],
+        };
+    }
+
     let mut tables = relation_keys(&stmt);
     // Sequences count as tables for the audit log and for sessions with no
     // tenant bound yet.
@@ -371,7 +386,13 @@ fn is_sql_mode(name: &ObjectName) -> bool {
     n == "sql_mode"
 }
 
-/// A new sql_mode must be a literal without lexical flags (or DEFAULT).
+/// A new sql_mode: a string literal must not hold a flag that changes how SQL is
+/// read. A number is refused (it is a bit mask, and the bits are not checked
+/// here), as is a placeholder. An expression, such as the one Rails sends at
+/// connect (`CONCAT(REPLACE(@@sql_mode, ...), ...)`), is allowed: its value is
+/// only known once it runs, so the proxy reads `@@SESSION.sql_mode` back after
+/// every statement that sets it, and ends the session if the new mode changes
+/// how SQL is read.
 fn sql_mode_ok(value: &Expr) -> bool {
     match value {
         Expr::Value(v) => match &v.value {
@@ -383,8 +404,21 @@ fn sql_mode_ok(value: &Expr) -> bool {
             _ => false,
         },
         Expr::Identifier(i) => i.value.eq_ignore_ascii_case("DEFAULT"),
-        _ => false,
+        _ => true,
     }
+}
+
+/// `SET [SESSION | LOCAL] TRANSACTION ...` changes only this session; `SET GLOBAL
+/// TRANSACTION ...` changes the server. sqlparser drops the scope word from
+/// the tree (all three read as the same `SetTransaction`), so it is read from
+/// the tokens. Executable comments (`SET /*!GLOBAL*/ TRANSACTION`) are unwrapped
+/// by the tokenizer, as MySQL runs them.
+fn set_transaction_scope_ok(sql: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&MySqlDialect {}, sql).tokenize() else { return false };
+    let mut words = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_)));
+    let is = |t: Option<&Token>, k: Keyword| matches!(t, Some(Token::Word(w)) if w.keyword == k);
+    is(words.next(), Keyword::SET)
+        && matches!(words.next(), Some(Token::Word(w)) if matches!(w.keyword, Keyword::SESSION | Keyword::LOCAL | Keyword::TRANSACTION))
 }
 
 /// Session-level SETs are allowed; GLOBAL / PERSIST, role changes and sql_mode
@@ -406,7 +440,9 @@ fn session_set_ok(set: &Set) -> bool {
             assignments.iter().all(|a| var_ok(&a.scope, &a.name, Some(&a.value)))
         }
         Set::SetNames { .. } | Set::SetNamesDefault {} | Set::SetTimeZone { .. } => true,
-        Set::SetTransaction { session, .. } => *session,
+        // The scope (SESSION, not GLOBAL) is checked on the tokens; see
+        // set_transaction_scope_ok.
+        Set::SetTransaction { .. } => true,
         _ => false,
     }
 }
@@ -426,9 +462,9 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
             if !session_set_ok(set) {
                 return Err(Refusal::new(
                     Reason::ForbiddenStatement,
-                    "only session variables may be set, and sql_mode only to a literal without \
-                     ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, \
-                     MSSQL, DB2, POSTGRESQL, MAXDB)",
+                    "only session variables may be set, and sql_mode not to a number or a mode \
+                     with ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, \
+                     ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)",
                 ));
             }
             rw.visit_subqueries(set, &Scope::new())?;

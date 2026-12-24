@@ -39,7 +39,7 @@ CALL do_things()
   => REFUSE forbidden_statement: statement is not allowed in a tenant session
 
 SET GLOBAL max_connections = 10
-  => REFUSE forbidden_statement: only session variables may be set, and sql_mode only to a literal without ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
+  => REFUSE forbidden_statement: only session variables may be set, and sql_mode not to a number or a mode with ANSI_QUOTES, NO_BACKSLASH_ESCAPES or a mode that includes them (ANSI, ORACLE, MSSQL, DB2, POSTGRESQL, MAXDB)
 
 SELECT * FROM orders INTO OUTFILE '/tmp/x'
   => REFUSE unparseable: sql parser error: Expected: end of statement, found: OUTFILE at Line: 1, Column: 27

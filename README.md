@@ -510,8 +510,9 @@ statement the way the server will. So it refuses `sql_mode` values with
 `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`, or a mode that includes it: `ANSI`, and
 MariaDB's `ORACLE`, `MSSQL`, `DB2`, `POSTGRESQL` and `MAXDB`. It also refuses
 MariaDB's `/*M! … */` executable comments. Before using a backend session, and
-again after a reset or when a `*` session binds a tenant, it reads the session's
-`sql_mode`. If that value has one of these modes, for example from the server's
+again after a reset, after any statement that sets `sql_mode` (Rails sets it
+with an expression at connect), and when a `*` session binds a tenant, it reads
+the session's `sql_mode`. If that value has one of these modes, for example from the server's
 global `sql_mode`, it refuses the connection. It also ends any session where the
 server reports `NO_BACKSLASH_ESCAPES`.
 
