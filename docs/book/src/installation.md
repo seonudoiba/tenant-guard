@@ -1,13 +1,15 @@
 # Installation
 
 tenant-guard is one binary, `tenant-guard`. It reads one config file,
-`tenant-guard.toml`, plus the secret files that config names. No releases are
-published yet, so every option below starts from a clone of the repository.
+`tenant-guard.toml`, plus the secret files that config names. Each option below
+can be built from a clone of the repository. A release (a `vX.Y.Z` tag, built by
+`.github/workflows/release.yml`) also publishes them ready-made; see
+[Releases](#releases).
 
 | Way | Build it with | Good for |
 |---|---|---|
 | `.deb` / `.rpm` package | `deploy/packaging/build.sh` | A proxy on the database host or an application host |
-| Static binary | `deploy/packaging/build.sh` | Any Linux x86_64, no dependencies |
+| Static binary | `deploy/packaging/build.sh` | Any Linux, x86_64 or aarch64, no dependencies |
 | Container image | `deploy/docker/Dockerfile` | Docker, Compose, Kubernetes |
 | Helm chart | `deploy/helm/tenant-guard` | Kubernetes, standalone or as a sidecar |
 | From source | `cargo build --release -p tenant-guard` | Development; Windows and macOS |
@@ -24,9 +26,10 @@ sudo apt install ./target/dist/tenant-guard_0.0.1-1_amd64.deb
 sudo dnf install ./target/dist/tenant-guard-0.0.1-1.x86_64.rpm
 ```
 
-`build.sh` builds a static musl binary, `tenant-guard-<version>-linux-x86_64`,
+`build.sh` builds a static musl binary, `tenant-guard-<version>-linux-<arch>`
+(x86_64 or aarch64, the machine's own),
 in Docker. It then wraps the binary in a `.deb` and an `.rpm` with
-[nfpm](https://nfpm.goreleaser.com) and writes `SHA256SUMS`.
+[nfpm](https://nfpm.goreleaser.com) and writes `SHA256SUMS-linux-<arch>`.
 
 A package:
 - creates the `tenant-guard` system user;
@@ -153,3 +156,37 @@ cargo build --release -p tenant-guard     # Rust 1.85 or later; target/release/t
 
 The Unix socket listener needs a Unix system. Everything else also runs on
 Windows and macOS, which is handy for development.
+
+## Releases
+
+Pushing a tag `vX.Y.Z` that matches the workspace version runs
+`.github/workflows/release.yml`, which drafts a GitHub release with:
+
+- `tenant-guard-<version>-linux-{x86_64,aarch64}`: static binaries, also as
+  `.tar.gz`, and `.deb` / `.rpm` packages for amd64 and arm64;
+- `tenant-guard-<version>-macos-{x86_64,aarch64}.tar.gz`;
+- `ghcr.io/<owner>/tenant-guard:<version>`: an image for linux/amd64 and
+  linux/arm64 on distroless, signed with cosign, with an SBOM and a provenance
+  attestation;
+- `SHA256SUMS`, signed (`SHA256SUMS.sigstore.json`), and an SPDX SBOM of the source;
+- `tenant-guard.rb`: a Homebrew formula for the macOS and Linux tarballs.
+
+Check a download:
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp 'https://github.com/seonudoiba/tenant-guard/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+and the image:
+
+```bash
+cosign verify ghcr.io/seonudoiba/tenant-guard:<version> \
+  --certificate-identity-regexp 'https://github.com/seonudoiba/tenant-guard/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+With Homebrew, put `tenant-guard.rb` in a tap's `Formula/` folder, then
+`brew install <owner>/<tap>/tenant-guard`.

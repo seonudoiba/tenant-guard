@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+# The release image, from the static binaries the release workflow builds
+# (target/dist/tenant-guard-<version>-linux-{x86_64,aarch64}): one image for
+# linux/amd64 and linux/arm64 without compiling under emulation. For a local
+# image built from source, use deploy/docker/Dockerfile.
+FROM gcr.io/distroless/static-debian13:nonroot
+ARG TARGETARCH
+ARG VERSION
+COPY --chmod=0755 dist/tenant-guard-${VERSION}-linux-${TARGETARCH} /usr/local/bin/tenant-guard
+ENV TENANT_GUARD_CONFIG=/etc/tenant-guard/tenant-guard.toml
+USER nonroot
+EXPOSE 3307 9307
+HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/tenant-guard", "health"]
+ENTRYPOINT ["/usr/local/bin/tenant-guard"]
+CMD ["run"]

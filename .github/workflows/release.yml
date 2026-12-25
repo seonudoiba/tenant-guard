@@ -1,0 +1,204 @@
+name: Release
+
+# Push a tag vX.Y.Z (matching the workspace version) to build and publish:
+#   - static Linux binaries (musl) and .deb / .rpm packages, x86_64 and aarch64
+#   - macOS binaries, x86_64 and aarch64
+#   - a multi-arch image (linux/amd64, linux/arm64) at ghcr.io/<owner>/tenant-guard,
+#     with an SBOM and provenance attestation, signed with cosign (keyless)
+#   - SHA256SUMS, signed with cosign, and a Homebrew formula
+# as a draft GitHub release, to review and publish by hand.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag to build (vX.Y.Z)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - id: v
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "v$v" = "$TAG" ] || { echo "tag $TAG does not match the workspace version $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      # Static musl binary, .deb and .rpm, built in Docker on this architecture.
+      - run: CARGO_BUILD_JOBS=4 deploy/packaging/build.sh
+      - name: Tarball
+        run: |
+          v=${{ needs.version.outputs.version }}
+          d=$(mktemp -d)
+          cp "target/dist/tenant-guard-$v-linux-${{ matrix.arch }}" "$d/tenant-guard"
+          cp tenant-guard.example.toml README.md LICENSE* "$d/" 2>/dev/null || true
+          tar -C "$d" -czf "target/dist/tenant-guard-$v-linux-${{ matrix.arch }}.tar.gz" .
+      - run: target/dist/tenant-guard-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }} --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            target/dist/tenant-guard-*
+            target/dist/tenant-guard_*
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { arch: aarch64, runner: macos-14 }
+          - { arch: x86_64, runner: macos-13 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked -p tenant-guard
+      - name: Tarball
+        run: |
+          v=${{ needs.version.outputs.version }}
+          mkdir -p dist pkg
+          strip target/release/tenant-guard
+          target/release/tenant-guard --version
+          cp target/release/tenant-guard tenant-guard.example.toml README.md pkg/
+          cp LICENSE* pkg/ 2>/dev/null || true
+          tar -C pkg -czf "dist/tenant-guard-$v-macos-${{ matrix.arch }}.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+
+  image:
+    name: Image
+    needs: [version, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # cosign keyless signing
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - name: Name the binaries by Docker architecture
+        run: |
+          v=${{ needs.version.outputs.version }}
+          cp "dist/tenant-guard-$v-linux-x86_64" "dist/tenant-guard-$v-linux-amd64"
+          cp "dist/tenant-guard-$v-linux-aarch64" "dist/tenant-guard-$v-linux-arm64"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/tenant-guard
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ needs.version.outputs.version }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the image
+        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/tenant-guard@${{ steps.build.outputs.digest }}"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/tenant-guard
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    name: Draft release
+    needs: [version, linux, macos, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/tenant-guard-${{ needs.version.outputs.version }}.spdx.json
+          upload-artifact: false
+      - name: Checksums and Homebrew formula
+        run: |
+          v=${{ needs.version.outputs.version }}
+          cd dist
+          rm -f SHA256SUMS-*
+          sha256sum tenant-guard* > SHA256SUMS
+          sum() { grep " tenant-guard-$v-$1.tar.gz$" SHA256SUMS | cut -d' ' -f1; }
+          sed -e "s/@VERSION@/$v/" \
+              -e "s/@SHA256_MACOS_AARCH64@/$(sum macos-aarch64)/" -e "s/@SHA256_MACOS_X86_64@/$(sum macos-x86_64)/" \
+              -e "s/@SHA256_LINUX_AARCH64@/$(sum linux-aarch64)/" -e "s/@SHA256_LINUX_X86_64@/$(sum linux-x86_64)/" \
+              -e '/^# Homebrew formula template/,/^#   brew install/d' \
+              ../deploy/homebrew/tenant-guard.rb.in > tenant-guard.rb
+          ! grep -q @ tenant-guard.rb
+          cat SHA256SUMS
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the checksums
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag --title "tenant-guard $TAG" \
+            --notes "Image: \`ghcr.io/${{ github.repository_owner }}/tenant-guard:${{ needs.version.outputs.version }}\` (linux/amd64, linux/arm64; signed with cosign, SBOM attached).
+
+          Verify the downloads: \`cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity-regexp 'https://github.com/${{ github.repository }}/' --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS\`" \
+            dist/*

@@ -1,0 +1,48 @@
+# Homebrew formula template. The release workflow fills in @VERSION@ and the
+# @SHA256_*@ checksums and attaches tenant-guard.rb to the release; copy it into
+# a tap (a repository named homebrew-<tap>, under Formula/) to publish it:
+#   brew install <owner>/<tap>/tenant-guard
+class TenantGuard < Formula
+  desc "Tenant-isolation proxy for MySQL and MariaDB"
+  homepage "https://github.com/seonudoiba/tenant-guard"
+  version "@VERSION@"
+  license any_of: ["Apache-2.0", "MIT"]
+
+  base = "https://github.com/seonudoiba/tenant-guard/releases/download/v#{version}"
+  on_macos do
+    on_arm do
+      url "#{base}/tenant-guard-#{version}-macos-aarch64.tar.gz"
+      sha256 "@SHA256_MACOS_AARCH64@"
+    end
+    on_intel do
+      url "#{base}/tenant-guard-#{version}-macos-x86_64.tar.gz"
+      sha256 "@SHA256_MACOS_X86_64@"
+    end
+  end
+  on_linux do
+    on_arm do
+      url "#{base}/tenant-guard-#{version}-linux-aarch64.tar.gz"
+      sha256 "@SHA256_LINUX_AARCH64@"
+    end
+    on_intel do
+      url "#{base}/tenant-guard-#{version}-linux-x86_64.tar.gz"
+      sha256 "@SHA256_LINUX_X86_64@"
+    end
+  end
+
+  def install
+    bin.install "tenant-guard"
+    pkgshare.install "tenant-guard.example.toml"
+  end
+
+  def caveats
+    <<~EOS
+      An example config is in #{opt_pkgshare}/tenant-guard.example.toml.
+      Run with: tenant-guard -c /path/to/tenant-guard.toml run
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/tenant-guard --version")
+  end
+end
