@@ -1,0 +1,39 @@
+name: Conformance
+
+# The driver matrix (conformance/README.md): nine drivers, each in its own
+# container, through the proxy, on each backend.
+on:
+  push:
+    branches: [main]
+    paths: ["conformance/**", "crates/**", "Cargo.lock", "tests/e2e/**", ".github/workflows/conformance.yml"]
+  pull_request:
+    paths: ["conformance/**", "crates/**", "Cargo.lock", "tests/e2e/**", ".github/workflows/conformance.yml"]
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drivers:
+    name: Drivers (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [mysql, mysql84, mariadb]
+    env:
+      TG_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release --locked -p tenant-guard
+      - run: bash conformance/run.sh
