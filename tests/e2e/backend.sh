@@ -22,7 +22,7 @@ winpath() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$
 db() { docker exec -i "$DB_CONTAINER" "$DB_CLIENT" "$@"; }
 
 # Docker Desktop gives containers host.docker.internal; on Linux, map it to the host.
-ADD_HOST=$([ "$(uname -s)" = Linux ] && echo --add-host=host.docker.internal:host-gateway)
+ADD_HOST=$([ "$(uname -s)" = Linux ] && echo --add-host=host.docker.internal:host-gateway || true)
 
 # Starts the container unless it is running, and waits until it serves queries.
 start_db() {
