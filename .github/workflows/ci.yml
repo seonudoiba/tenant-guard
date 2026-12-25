@@ -79,6 +79,15 @@ jobs:
           . tests/e2e/backend.sh
           docker logs "$DB_CONTAINER" 2>&1 | tail -100
 
+  sample:
+    name: Sample app (compose)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # MySQL, the proxy image built from source, and the sample app; checks
+      # that each tenant sees only its own rows.
+      - run: bash examples/docker-compose/test.sh
+
   bench:
     name: Benchmark gate
     runs-on: ubuntu-24.04

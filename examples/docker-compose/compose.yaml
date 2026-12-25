@@ -1,0 +1,48 @@
+# The quick start as one compose file: MySQL, tenant-guard in front of it, and
+# the sample app (examples/sample-saas) using it.
+#   examples/docker-compose/setup.sh      # secrets and config, into ./demo
+#   docker compose -f examples/docker-compose/compose.yaml up -d
+#   curl -H 'X-User: ada@acme.test' 127.0.0.1:8080/projects
+# test.sh does all of it and checks the answers.
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root-sample-pw
+    volumes:
+      - ../sample-saas/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uroot", "-proot-sample-pw"]
+      interval: 3s
+      retries: 60
+
+  tenant-guard:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: tenant-guard
+    volumes:
+      - ./demo:/etc/tenant-guard:ro
+    ports:
+      - "127.0.0.1:3307:3307"
+      - "127.0.0.1:9307:9307"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  app:
+    build: ../sample-saas
+    environment:
+      DB_HOST: tenant-guard
+      DB_PORT: "3307"
+      DB_USER: app
+      DB_PASSWORD: app-sample-pw
+      TOKEN_KEY_FILE: /secrets/token.key
+      PLATFORM_KEY_FILE: /secrets/platform.key
+    volumes:
+      - ./demo/secrets/token.key:/secrets/token.key:ro
+      - ./demo/secrets/platform.key:/secrets/platform.key:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - tenant-guard

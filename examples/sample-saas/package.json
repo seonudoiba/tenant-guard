@@ -1,0 +1,8 @@
+{
+  "name": "tenant-guard-sample-saas",
+  "private": true,
+  "type": "module",
+  "description": "A small multi-tenant project tracker that reaches MySQL through tenant-guard.",
+  "scripts": { "start": "node app.mjs" },
+  "dependencies": { "mysql2": "^3.11.0" }
+}

@@ -1,0 +1,18 @@
+# The sample app's tables, as tenant-guard's config lists them
+# (setup.sh puts this at the end of the generated config).
+[tenancy]
+default_column = "tenant_id"
+databases = ["saas"]
+
+[tables]
+tenant = ["users", "projects"]
+global = ["plans"]
+
+[tables.root]
+table = "tenants"
+protected_columns = ["plan"]
+
+[[tables.derived]]
+table = "tasks"
+parent = "projects"
+foreign_key = "project_id"
