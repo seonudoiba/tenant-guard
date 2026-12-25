@@ -32,8 +32,9 @@ await conn.query("SET @__tenant = ?", [tenantToken(tenantId, key)]);
 ```
 
 The `tenant_token` functions are short, and are shown in full on the
-[Token format](token-format.md) page. Copy one into your code. Signing libraries
-for PHP, Python, Node.js, Go, Java and Ruby are planned.
+[Token format](token-format.md#signers) page, for PHP, Python, Node.js, Go,
+Java and Ruby. Copy one into your code. The [framework guides](guides.md) show
+where the binding goes in each framework.
 
 The proxy checks the token and binds the session. The statement never reaches
 the database.
@@ -58,9 +59,13 @@ don't change.
 actor is written to every audit line of the session. It is never used for
 decisions.
 
-**Expiry.** The expiry is checked when the token binds the session. A session
-stays bound after its token expires, until it binds again, resets or
+**Expiry.** By default the expiry is checked when the token binds the session.
+A session stays bound after its token expires, until it binds again, resets or
 disconnects. Use short lifetimes, for example one request's or one job's worth.
+With `[policy] expiry_mode = "per_statement"`, the proxy also checks the expiry
+before every statement. Once the token has expired, it refuses statements
+(`bad_bind expired_token`) until the session binds again. Use this setting for
+long-lived sessions that must not outlive their token.
 
 ## Connection attribute
 
@@ -111,6 +116,12 @@ Its sessions:
   log, even with `log_passes` off, and counted in
   `tg_platform_statements_total`.
 - **Support work:** prefer impersonating the tenant to using `*`.
+- **Expected actors:** `[policy] platform_actors = ["job:*", "migrate"]` lists
+  the actors that may bind `*` or `*:ro` (`job:*` matches a prefix). A platform
+  binding by any other actor still goes through, but the proxy logs it, adds
+  `unexpected_platform_actor` to its audit line and counts it in
+  `tg_platform_unexpected_actor_total`, which
+  `deploy/monitoring/alerts.yml` alerts on.
 
 ## Before a tenant is bound
 

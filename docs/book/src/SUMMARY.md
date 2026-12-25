@@ -17,6 +17,17 @@
 - [Rewriting and refusal rules](rules.md)
 - [Modes and rollout](modes-and-rollout.md)
 
+# Framework guides
+
+- [Overview](guides.md)
+    - [Laravel](guide-laravel.md)
+    - [Symfony](guide-symfony.md)
+    - [Django](guide-django.md)
+    - [Rails](guide-rails.md)
+    - [Spring Boot](guide-spring-boot.md)
+    - [Express / NestJS](guide-express.md)
+    - [Go](guide-go.md)
+
 # Reference
 
 - [Configuration](configuration.md)

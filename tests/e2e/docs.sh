@@ -4,7 +4,7 @@
 #     the built pages resolves;
 #   - the reason codes on the error-codes page are exactly the ones in the code,
 #     and every metric on the metrics page is one the code exports;
-#   - the token signers (PHP, Python, Node.js, each if installed) and the test
+#   - the token signers (PHP, Python, Node.js, Go, Java, Ruby, each if installed) and the test
 #     vectors on the token-format page verify with `tenant-guard token verify`;
 #   - the quick start runs as written, against MySQL 8.4 in Docker, and shows
 #     what the page says it shows.
@@ -121,6 +121,15 @@ else echo "  skip  Python signer (no python)"; fi
 if command -v node >/dev/null; then
   has "the Node.js signer's token verifies" '^tenant: 7 actor: user:1 ' "$(verify "$(node "$(winpath "$S/sign.mjs")" 7 "$KEY" user:1)")"
 else echo "  skip  Node.js signer (no node)"; fi
+if command -v go >/dev/null; then
+  has "the Go signer's token verifies" '^tenant: 7 actor: user:1 ' "$(verify "$(go run "$(winpath "$S/sign.go")" 7 "$KEY" user:1)")"
+else echo "  skip  Go signer (no go)"; fi
+if command -v java >/dev/null; then
+  has "the Java signer's token verifies" '^tenant: 7 actor: user:1 ' "$(verify "$(java "$(winpath "$S/TenantToken.java")" 7 "$KEY" user:1)")"
+else echo "  skip  Java signer (no java)"; fi
+if command -v ruby >/dev/null; then
+  has "the Ruby signer's token verifies" '^tenant: 7 actor: user:1 ' "$(verify "$(ruby "$(winpath "$S/sign.rb")" 7 "$KEY" user:1)")"
+else echo "  skip  Ruby signer (no ruby)"; fi
 has "a platform token signed with the ordinary key is refused" 'platform tokens need the platform key' \
   "$(verify "$(pyrun "$(winpath "$S/sign.py")" '*' "$KEY")")"
 

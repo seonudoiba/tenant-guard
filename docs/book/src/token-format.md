@@ -30,8 +30,8 @@ v1.<tenant>.<actor>.<expiry>.<nonce>.<mac>
 
 ## Signers
 
-These three files are tested against the proxy's own verification, by
-`tests/e2e/docs.sh`.
+These files are tested against the proxy's own verification by
+`tests/e2e/docs.sh`, each one whenever its language is installed.
 
 PHP:
 
@@ -49,6 +49,24 @@ Node.js:
 
 ```js
 {{#include signers/sign.mjs}}
+```
+
+Go:
+
+```go
+{{#include signers/sign.go}}
+```
+
+Java:
+
+```java
+{{#include signers/TenantToken.java}}
+```
+
+Ruby:
+
+```ruby
+{{#include signers/sign.rb}}
 ```
 
 From the command line, the proxy can sign and check tokens with the keys in its
