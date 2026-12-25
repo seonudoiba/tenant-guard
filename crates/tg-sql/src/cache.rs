@@ -293,7 +293,10 @@ fn plan_from(a: Analysis, lits: &[(Range<usize>, LitKind)], marker_tenant: &Tena
         Outcome::Pass => CachedOutcome::Pass,
         Outcome::Refuse(r) => CachedOutcome::Refuse(r),
         Outcome::Bind { .. } => return None,
-        Outcome::Rewrite { sql, param_checks } => {
+        // Plans whose writes need a parent check read their literals, so they
+        // never get here; refuse to cut one all the same.
+        Outcome::Rewrite { parent_checks, .. } if !parent_checks.is_empty() => return None,
+        Outcome::Rewrite { sql, param_checks, .. } => {
             let mut needles: Vec<(String, Seg)> =
                 lits.iter().enumerate().map(|(i, (_, kind))| (marker(i, *kind), Seg::Literal(i))).collect();
             if let Some(t) = tenant_text(marker_tenant) {
@@ -365,7 +368,7 @@ fn instantiate(entry: &Entry, sql: &str, lits: &[(Range<usize>, LitKind)], tenan
                     Seg::Tenant => out.push_str(&tenant),
                 }
             }
-            Outcome::Rewrite { sql: out, param_checks: param_checks.clone() }
+            Outcome::Rewrite { sql: out, param_checks: param_checks.clone(), parent_checks: vec![] }
         }
     };
     Analysis { kind: *kind, outcome, tables: tables.clone() }

@@ -133,6 +133,8 @@ pub struct Counters {
     pub bind_failures: AtomicU64,
     pub backend_errors: AtomicU64,
     pub platform_statements: AtomicU64,
+    /// `*` / `*:ro` binds by an actor not in `[policy] platform_actors`.
+    pub platform_unexpected_actor: AtomicU64,
     /// Time from receiving a statement to forwarding (or refusing) it, by plan
     /// cache result: parsing, rewriting, policy and the audit line.
     pub decision_time: [Histogram; DECISION_LABELS.len()],
@@ -219,6 +221,7 @@ impl Counters {
         line("tg_bind_failures_total", "counter", "Rejected tenant tokens.", format!("tg_bind_failures_total {}\n", g(&self.bind_failures)));
         line("tg_backend_errors_total", "counter", "Backend connection failures.", format!("tg_backend_errors_total {}\n", g(&self.backend_errors)));
         line("tg_platform_statements_total", "counter", "Statements in platform (*, *:ro) sessions.", format!("tg_platform_statements_total {}\n", g(&self.platform_statements)));
+        line("tg_platform_unexpected_actor_total", "counter", "Platform (*, *:ro) binds by an actor not in [policy] platform_actors.", format!("tg_platform_unexpected_actor_total {}\n", g(&self.platform_unexpected_actor)));
         let mut body = String::new();
         for (label, h) in DECISION_LABELS.iter().zip(&self.decision_time) {
             h.prometheus("tg_decision_seconds", &format!("cache=\"{label}\""), &mut body);

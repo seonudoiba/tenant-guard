@@ -69,12 +69,31 @@ fn files() -> Vec<(String, String, Vec<String>)> {
     out
 }
 
+/// `REWRITE sql  -- check params [..]  -- check parents orders.id IN (17, ?1)`.
+fn rewrite_text(sql: &str, param_checks: &[usize], parent_checks: &[tg_sql::ParentCheck]) -> String {
+    let mut out = format!("REWRITE {sql}");
+    if !param_checks.is_empty() {
+        out.push_str(&format!("  -- check params {param_checks:?}"));
+    }
+    for c in parent_checks {
+        let values: Vec<String> = c
+            .values
+            .iter()
+            .map(|v| match v {
+                tg_sql::KeyValue::Literal(s) => s.clone(),
+                tg_sql::KeyValue::Param(i) => format!("?{}", i + 1),
+            })
+            .collect();
+        out.push_str(&format!("  -- check parents {}.{} IN ({})", c.parent, c.parent_key, values.join(", ")));
+    }
+    out
+}
+
 fn describe(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Pass => "PASS".to_owned(),
         Outcome::Bind { token } => format!("BIND {token}"),
-        Outcome::Rewrite { sql, param_checks } if param_checks.is_empty() => format!("REWRITE {sql}"),
-        Outcome::Rewrite { sql, param_checks } => format!("REWRITE {sql}  -- check params {param_checks:?}"),
+        Outcome::Rewrite { sql, param_checks, parent_checks } => rewrite_text(sql, param_checks, parent_checks),
         Outcome::Refuse(r) => format!("REFUSE {}: {}", r.reason.code(), r.detail),
     }
 }

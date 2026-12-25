@@ -7,6 +7,7 @@ mod session;
 
 pub use conn::Conn;
 pub use pool::PoolConfig;
+
 #[cfg(unix)]
 pub use conn::UnixSocket;
 
@@ -40,6 +41,17 @@ pub struct ProxyConfig {
     pub pool: PoolConfig,
 }
 
+/// When a token's expiry is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExpiryMode {
+    /// When it binds; the session then keeps its tenant until it closes or binds again.
+    #[default]
+    AtBind,
+    /// Also before every statement: once the token expires, statements are
+    /// refused until the session binds again.
+    PerStatement,
+}
+
 /// Settings a config reload replaces.
 pub struct Policy {
     /// The mode of each database (a default and overrides).
@@ -51,6 +63,22 @@ pub struct Policy {
     pub pinned: HashMap<String, tg_policy::Binding>,
     /// TLS for application connections.
     pub client_tls: Option<ClientTls>,
+    pub expiry_mode: ExpiryMode,
+    /// Actors expected to bind `*` or `*:ro` (`job:*` matches a prefix). Any
+    /// other actor still binds, and is counted and logged. Empty: no check.
+    pub platform_actors: Vec<String>,
+}
+
+/// Whether `actor` is one of the `[policy] platform_actors` (always, if none are set).
+pub fn expected_platform_actor(patterns: &[String], actor: Option<&str>) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let Some(actor) = actor else { return false };
+    patterns.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => actor.starts_with(prefix),
+        None => p == actor,
+    })
 }
 
 /// One generation of the policy, with the plan cache built under it. A session
@@ -291,4 +319,22 @@ fn spawn_session(conn: Conn, peer: String, shared: &Arc<Shared>) {
         }
         Counters::dec(&shared.counters.connections_active);
     });
+}
+
+#[cfg(test)]
+mod platform_actor_tests {
+    use super::expected_platform_actor;
+
+    #[test]
+    fn patterns() {
+        let p = vec!["job:*".to_owned(), "migrate".to_owned()];
+        assert!(expected_platform_actor(&p, Some("job:nightly")));
+        assert!(expected_platform_actor(&p, Some("migrate")));
+        assert!(!expected_platform_actor(&p, Some("migrate:2")));
+        assert!(!expected_platform_actor(&p, Some("admin:17")));
+        assert!(!expected_platform_actor(&p, None));
+        // No list: nothing to compare with.
+        assert!(expected_platform_actor(&[], Some("admin:17")));
+        assert!(expected_platform_actor(&[], None));
+    }
 }

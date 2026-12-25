@@ -94,6 +94,13 @@ platform_secret_file = "secrets/platform.key"  # signs * and *:ro tokens
 
 [policy]
 mode = "observe"                 # observe | enforce | strict
+# When a token's expiry is checked: at_bind (default), or per_statement too,
+# so a session whose token expires must bind again before its next statement.
+expiry_mode = "at_bind"
+# Actors expected to bind * or *:ro ("job:*" matches a prefix). Any other actor
+# still binds, and is counted in tg_platform_unexpected_actor_total and noted in
+# the audit log, for the alert in deploy/monitoring. Empty: no check.
+# platform_actors = ["job:*", "migrate"]
 # A mode per guarded database, overriding `mode` for it, to roll out one
 # application at a time. A statement that names several databases runs under
 # the strictest of their modes and the current database's.

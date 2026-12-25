@@ -98,9 +98,13 @@ can set another one for a table.
 `order_lines.order_id` points at `orders.id`. The parent may itself be derived,
 and the filters then nest.
 
-They have two limits for now:
-- inserting into a derived table is refused (`derived_write`);
-- so is changing its foreign key column.
+Writes that set the foreign key are checked before they are sent: the proxy
+asks the backend whether every key is a parent row the tenant can read. An
+`INSERT` must give the key as a literal or a `?` (not `NULL`, an expression or
+`INSERT … SELECT`), and can't use `ON DUPLICATE KEY UPDATE` or `REPLACE`: a
+derived table has no tenant column to guard a key conflict with, so the row in
+conflict could be another tenant's. Each such write costs one extra query to the
+backend.
 
 Adding the tenant column to a derived table makes it a plain tenant table,
 which is simpler and faster.

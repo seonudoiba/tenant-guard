@@ -222,6 +222,30 @@ pub struct Policy {
     /// A mode for one guarded database, overriding `mode` for it.
     #[serde(default)]
     pub databases: BTreeMap<String, Mode>,
+    /// When token expiry is checked: `at_bind` (default) or `per_statement`.
+    #[serde(default)]
+    pub expiry_mode: ExpiryMode,
+    /// Actors expected to bind `*` or `*:ro`; `job:*` matches a prefix. Any
+    /// other actor is counted in `tg_platform_unexpected_actor_total`.
+    #[serde(default)]
+    pub platform_actors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryMode {
+    #[default]
+    AtBind,
+    PerStatement,
+}
+
+impl From<ExpiryMode> for tg_proxy::ExpiryMode {
+    fn from(m: ExpiryMode) -> Self {
+        match m {
+            ExpiryMode::AtBind => tg_proxy::ExpiryMode::AtBind,
+            ExpiryMode::PerStatement => tg_proxy::ExpiryMode::PerStatement,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -510,6 +534,22 @@ mod tests {
         assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"$A$005$short\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\ncaching_sha2_hash = \"abc\"").is_err());
         assert!(load("[[frontend.users]]\nname = \"a\"\npassword_hash = \"*12\"").is_err());
+    }
+
+    #[test]
+    fn expiry_mode_and_platform_actors() {
+        let load = |policy: &str| -> Result<Config, toml::de::Error> {
+            toml::from_str(&format!(
+                "[backend]\nuser = \"tg\"\n[token]\nsecret_file = \"t\"\n[tenancy]\ndefault_column = \"tenant_id\"\ndatabases = [\"shop\"]\n{policy}"
+            ))
+        };
+        let c = load("").unwrap();
+        assert_eq!(c.policy.expiry_mode, ExpiryMode::AtBind);
+        assert!(c.policy.platform_actors.is_empty());
+        let c = load("[policy]\nexpiry_mode = \"per_statement\"\nplatform_actors = [\"job:*\", \"migrate\"]").unwrap();
+        assert_eq!(c.policy.expiry_mode, ExpiryMode::PerStatement);
+        assert_eq!(c.policy.platform_actors, ["job:*", "migrate"]);
+        assert!(load("[policy]\nexpiry_mode = \"always\"").is_err());
     }
 
     #[test]

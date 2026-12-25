@@ -1,0 +1,15 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: out
+---
+orders.id IN (7)
+  => Ok("SELECT COUNT(*) FROM (SELECT 7 AS k) AS __tg_keys WHERE NOT EXISTS (SELECT 1 FROM orders AS __tg_parent WHERE (__tg_parent.id = __tg_keys.k) AND __tg_parent.tenant_id = 42)")
+
+orders.id IN (7, '8', 9)
+  => Ok("SELECT COUNT(*) FROM (SELECT 7 AS k UNION SELECT '8' AS k UNION SELECT 9 AS k) AS __tg_keys WHERE NOT EXISTS (SELECT 1 FROM orders AS __tg_parent WHERE (__tg_parent.id = __tg_keys.k) AND __tg_parent.tenant_id = 42)")
+
+order_lines.id IN (5)
+  => Ok("SELECT COUNT(*) FROM (SELECT 5 AS k) AS __tg_keys WHERE NOT EXISTS (SELECT 1 FROM order_lines AS __tg_parent WHERE (__tg_parent.id = __tg_keys.k) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = __tg_parent.order_id) AND __tg_p1.tenant_id = 42))")
+
+app.audit_events.id IN (1)
+  => Ok("SELECT COUNT(*) FROM (SELECT 1 AS k) AS __tg_keys WHERE NOT EXISTS (SELECT 1 FROM app.audit_events AS __tg_parent WHERE (__tg_parent.id = __tg_keys.k) AND __tg_parent.tenant_id = 42)")

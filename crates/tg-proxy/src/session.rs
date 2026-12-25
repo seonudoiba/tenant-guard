@@ -20,12 +20,12 @@ use tg_protocol::stmt::{
 use tg_protocol::tls::Stream;
 use tg_protocol::{Packet, PacketStream, ProtocolError};
 use tg_protocol::client::quote;
-use tg_sql::{Analysis, CacheResult, Context, Outcome, Reason, Refusal, StatementKind};
+use tg_sql::{Analysis, CacheResult, Context, KeyValue, Outcome, ParentCheck, Reason, Refusal, StatementKind};
 use tokio::net::TcpStream;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::pool::{self, Backend, Io, Key};
-use crate::{Conn, Live, ProxyError, Shared};
+use crate::{Conn, ExpiryMode, Live, ProxyError, Shared, expected_platform_actor};
 type R<T> = Result<T, ProxyError>;
 
 /// A tenant id no real tenant has; used to analyze statements before binding.
@@ -36,6 +36,8 @@ struct Stmt {
     sql: String,
     num_params: u16,
     param_checks: Vec<usize>,
+    /// Derived-table keys the statement writes, checked at each execute.
+    parent_checks: Vec<ParentCheck>,
     types: Vec<(u8, bool)>,
     long_data: Vec<bool>,
     /// Raw parameter types from the last execute that sent them.
@@ -411,6 +413,9 @@ impl Session<'_> {
             (a, how) = live.plan_cache.analyze(sql, &ctx);
         }
         self.last_cache.set(how);
+        if self.token_expired() && !matches!(a.outcome, Outcome::Bind { .. }) {
+            a.outcome = Outcome::Refuse(Refusal::new(Reason::BadBind, EXPIRED_IN_SESSION));
+        }
         if self.binding.is_none() && !matches!(a.outcome, Outcome::Bind { .. } | Outcome::Refuse(_)) {
             // Before a tenant is bound, only statements that touch no table run.
             if !a.tables.is_empty() {
@@ -426,10 +431,10 @@ impl Session<'_> {
         let counters = &self.shared.counters;
         let (plan, decision, reason, detail, rewritten, checks) = match &a.outcome {
             Outcome::Pass => (Plan::Forward(sql.to_owned()), "pass", None, None, None, vec![]),
-            Outcome::Rewrite { sql: new, param_checks } if enforce => {
+            Outcome::Rewrite { sql: new, param_checks, .. } if enforce => {
                 (Plan::Forward(new.clone()), "rewrite", None, None, Some(new.as_str()), param_checks.clone())
             }
-            Outcome::Rewrite { sql: new, param_checks } => (
+            Outcome::Rewrite { sql: new, param_checks, .. } => (
                 Plan::Forward(sql.to_owned()),
                 "would_rewrite",
                 None,
@@ -519,10 +524,26 @@ impl Session<'_> {
     }
 
     /// Verifies a token and checks that this session may switch to its tenant.
+    /// `[policy] expiry_mode = "per_statement"` and the session's token has expired.
+    fn token_expired(&self) -> bool {
+        self.live.policy.expiry_mode == ExpiryMode::PerStatement
+            && self.binding.as_ref().is_some_and(|b| b.expiry <= unix_now())
+    }
+
+    /// A platform bind by an actor not in `[policy] platform_actors`: counted,
+    /// logged, and noted in the audit line. The bind still happens.
+    fn platform_actor_note(&self, b: &Binding) -> Option<&'static str> {
+        if !b.tenant.is_platform() || expected_platform_actor(&self.live.policy.platform_actors, b.actor.as_deref()) {
+            return None;
+        }
+        Counters::inc(&self.shared.counters.platform_unexpected_actor);
+        warn!(conn = self.conn_id, actor = b.actor.as_deref().unwrap_or("-"), tenant = %b.tenant, "platform session bound by an actor not in platform_actors");
+        Some("unexpected_platform_actor")
+    }
+
     fn verify_token(&self, token_text: &str) -> Result<Binding, Refusal> {
         let policy = &self.live.policy;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        token::verify(&policy.keys, token_text, policy.registry.id_type, now)
+        token::verify(&policy.keys, token_text, policy.registry.id_type, unix_now())
             .map_err(|e| match e {
                 TokenError::Expired => Refusal::new(Reason::BadBind, "expired_token"),
                 other => Refusal::new(Reason::BadBind, format!("bad_token: {other}")),
@@ -544,9 +565,11 @@ impl Session<'_> {
         };
         match self.verify_token(text) {
             Ok(b) => {
+                let note = self.platform_actor_note(&b);
                 self.binding = Some(b.clone());
                 self.login_binding = Some(b);
-                self.audit(self.mode(), "bind", StatementKind::Set, "connect", &[], None, Some("connection_attribute"), None, None, started);
+                let detail = note.map_or("connection_attribute", |_| "connection_attribute, unexpected_platform_actor");
+                self.audit(self.mode(), "bind", StatementKind::Set, "connect", &[], None, Some(detail), None, None, started);
                 Ok(())
             }
             Err(r) => {
@@ -579,6 +602,7 @@ impl Session<'_> {
                     }
                 }
                 let changed = self.binding.as_ref().map(|old| old.tenant != b.tenant).unwrap_or(true);
+                let note = self.platform_actor_note(&b);
                 self.binding = Some(b);
                 if changed {
                     // Rewritten statements carry the old tenant; prepare them again on use.
@@ -588,7 +612,7 @@ impl Session<'_> {
                         }
                     }
                 }
-                self.audit(self.mode(), "bind", StatementKind::Set, "query", &[], None, None, None, None, started);
+                self.audit(self.mode(), "bind", StatementKind::Set, "query", &[], None, note, None, None, started);
                 self.client.write_flush(1, &ok_packet(0, 0, self.status, 0)).await?;
             }
             Err(r) => {
@@ -643,6 +667,10 @@ impl Session<'_> {
                 self.client.write_flush(1, &pkt).await?;
             }
             Plan::Forward(text) => {
+                let parents = parent_checks_of(&a);
+                if !parents.is_empty() && !self.parents_ok(&parents, None, mode, &sql, a.kind, &a.tables, "query", started).await? {
+                    return Ok(());
+                }
                 let mut payload = Vec::with_capacity(text.len() + 1);
                 payload.push(com::QUERY);
                 payload.extend_from_slice(text.as_bytes());
@@ -688,6 +716,83 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// Checks, on the backend, that every derived-table key a write sets is the
+    /// key of a parent row the tenant can read. `false` if the write was refused
+    /// (the client has its error); in observe mode a failed check is logged as
+    /// `would_refuse` and the write goes ahead.
+    #[allow(clippy::too_many_arguments)]
+    async fn parents_ok(
+        &mut self,
+        checks: &[ParentCheck],
+        params: Option<&[ParamValue]>,
+        mode: Mode,
+        sql: &str,
+        kind: StatementKind,
+        tables: &[String],
+        command: &str,
+        started: Instant,
+    ) -> R<bool> {
+        let Some(detail) = self.failed_parent_check(checks, params).await? else { return Ok(true) };
+        let counters = &self.shared.counters;
+        if mode.enforces() {
+            self.audit(mode, "refuse", kind, command, tables, Some("tenant_mismatch"), Some(&detail), Some(sql), None, started);
+            Counters::inc(&counters.statements_refuse);
+            self.reply_err(1, Reason::TenantMismatch, &detail).await?;
+            return Ok(false);
+        }
+        self.audit(mode, "would_refuse", kind, command, tables, Some("tenant_mismatch"), Some(&detail), Some(sql), None, started);
+        Counters::inc(&counters.statements_would_refuse);
+        Ok(true)
+    }
+
+    /// `None` if every key checks out, else why not.
+    async fn failed_parent_check(&mut self, checks: &[ParentCheck], params: Option<&[ParamValue]>) -> R<Option<String>> {
+        // Only tenant sessions write with checks; `*` sessions pass as written.
+        let Some(tenant @ Tenant::One(_)) = self.binding.as_ref().map(|b| b.tenant.clone()) else { return Ok(None) };
+        let mut queries = Vec::with_capacity(checks.len());
+        {
+            let ctx = Context { registry: &self.live.policy.registry, tenant: &tenant, strict: false, mariadb: self.mariadb };
+            for c in checks {
+                let mut values = Vec::with_capacity(c.values.len());
+                for v in &c.values {
+                    let text = match v {
+                        KeyValue::Literal(s) => s.clone(),
+                        KeyValue::Param(i) => match params.and_then(|p| p.get(*i)) {
+                            Some(ParamValue::Int(n)) => n.to_string(),
+                            Some(ParamValue::UInt(n)) => n.to_string(),
+                            Some(ParamValue::Bytes(b)) => match std::str::from_utf8(b) {
+                                Ok(s) => quote(s),
+                                Err(_) => return Ok(Some(format!("parameter {} is not text", i + 1))),
+                            },
+                            Some(ParamValue::Null) => {
+                                return Ok(Some(format!("parameter {} sets a derived table's key to NULL", i + 1)));
+                            }
+                            _ => return Ok(Some(format!("parameter {} cannot be checked against `{}`", i + 1, c.parent))),
+                        },
+                    };
+                    values.push(text);
+                }
+                match tg_sql::parent_check_sql(&ctx, &c.parent, &c.parent_key, &values) {
+                    Ok(q) => queries.push((c.parent.clone(), q)),
+                    Err(r) => return Ok(Some(r.detail)),
+                }
+            }
+        }
+        for (parent, q) in queries {
+            let missing = match tg_protocol::client::query(&mut self.backend, self.caps, &q).await {
+                Ok(rows) => rows.first().and_then(|r| r.first()).cloned().flatten(),
+                Err(ProtocolError::Server { message, .. }) => {
+                    return Ok(Some(format!("the check against `{parent}` failed: {message}")));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if missing.as_deref() != Some("0") {
+                return Ok(Some(format!("a key is not one of this tenant's `{parent}` rows")));
+            }
+        }
+        Ok(None)
+    }
+
     async fn on_init_db(&mut self, p: Packet) -> R<()> {
         let db = String::from_utf8_lossy(&p.payload[1..]).into_owned();
         let tenant_session = self.binding.as_ref().is_none_or(|b| !b.tenant.is_platform());
@@ -728,6 +833,7 @@ impl Session<'_> {
                         sql,
                         num_params,
                         param_checks: checks,
+                        parent_checks: parent_checks_of(&a),
                         types: Vec::new(),
                         long_data: vec![false; num_params as usize],
                         raw_types: None,
@@ -790,6 +896,18 @@ impl Session<'_> {
             return Ok(());
         };
 
+        if self.token_expired() {
+            let (mode, sql) = (st.mode, st.sql.clone());
+            if mode.enforces() {
+                self.audit(mode, "refuse", StatementKind::Other, "execute", &[], Some("bad_bind"), Some(EXPIRED_IN_SESSION), Some(&sql), None, started);
+                Counters::inc(&self.shared.counters.statements_refuse);
+                return self.reply_err(1, Reason::BadBind, EXPIRED_IN_SESSION).await;
+            }
+            self.audit(mode, "would_refuse", StatementKind::Other, "execute", &[], Some("bad_bind"), Some(EXPIRED_IN_SESSION), Some(&sql), None, started);
+            Counters::inc(&self.shared.counters.statements_would_refuse);
+        }
+        let Some(st) = self.stmts.get(&client_id) else { return Ok(()) };
+
         // Prepared for another tenant (or before binding), under an older
         // config, or in a database with another mode: prepare again.
         let current = self.binding.as_ref().map(|b| b.tenant.clone());
@@ -818,6 +936,7 @@ impl Session<'_> {
             }
             st.backend_id = backend_id;
             st.param_checks = checks;
+            st.parent_checks = parent_checks_of(&a);
             st.tenant = current;
             st.generation = self.live.generation;
             st.db_mode = db_mode;
@@ -848,6 +967,14 @@ impl Session<'_> {
                 }
                 self.audit(mode, "would_refuse", StatementKind::Other, "execute", &tables, Some("tenant_mismatch"), Some(&detail), Some(&self.stmts[&client_id].sql), None, started);
                 Counters::inc(&self.shared.counters.statements_would_refuse);
+            }
+        }
+        if !self.stmts[&client_id].parent_checks.is_empty() {
+            let st = self.stmts.get_mut(&client_id).expect("present");
+            let (checks, mode, sql) = (st.parent_checks.clone(), st.mode, st.sql.clone());
+            let values = parse_execute_params(&p.payload, st.num_params as usize, &mut st.types, &st.long_data).ok();
+            if !self.parents_ok(&checks, values.as_deref(), mode, &sql, StatementKind::Other, &[], "execute", started).await? {
+                return Ok(());
             }
         }
         let st = self.stmts.get_mut(&client_id).expect("present");
@@ -985,6 +1112,19 @@ impl Session<'_> {
         };
         self.client.flush().await?;
         Ok(ok)
+    }
+}
+
+const EXPIRED_IN_SESSION: &str = "expired_token: the session's token has expired; bind again";
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn parent_checks_of(a: &Analysis) -> Vec<ParentCheck> {
+    match &a.outcome {
+        Outcome::Rewrite { parent_checks, .. } => parent_checks.clone(),
+        _ => Vec::new(),
     }
 }
 

@@ -35,6 +35,26 @@ parent = "order_lines"
 foreign_key = "line_id"
 "#;
 
+/// `REWRITE sql  -- check params [..]  -- check parents orders.id IN (17, ?1)`.
+fn rewrite_text(sql: &str, param_checks: &[usize], parent_checks: &[tg_sql::ParentCheck]) -> String {
+    let mut out = format!("REWRITE {sql}");
+    if !param_checks.is_empty() {
+        out.push_str(&format!("  -- check params {param_checks:?}"));
+    }
+    for c in parent_checks {
+        let values: Vec<String> = c
+            .values
+            .iter()
+            .map(|v| match v {
+                tg_sql::KeyValue::Literal(s) => s.clone(),
+                tg_sql::KeyValue::Param(i) => format!("?{}", i + 1),
+            })
+            .collect();
+        out.push_str(&format!("  -- check parents {}.{} IN ({})", c.parent, c.parent_key, values.join(", ")));
+    }
+    out
+}
+
 fn registry() -> Registry {
     Registry::from_toml(REGISTRY).expect("registry")
 }
@@ -48,8 +68,7 @@ fn run_with(cases: &[&str], tenant: &Tenant, strict: bool) -> String {
         let result = match a.outcome {
             Outcome::Pass => "PASS".to_owned(),
             Outcome::Bind { token } => format!("BIND {token}"),
-            Outcome::Rewrite { sql, param_checks } if param_checks.is_empty() => format!("REWRITE {sql}"),
-            Outcome::Rewrite { sql, param_checks } => format!("REWRITE {sql}  -- check params {param_checks:?}"),
+            Outcome::Rewrite { sql, param_checks, parent_checks } => rewrite_text(&sql, &param_checks, &parent_checks),
             Outcome::Refuse(r) => format!("REFUSE {}: {}", r.reason.code(), r.detail),
         };
         out.push_str(&format!("{sql}\n  => {result}\n\n"));
@@ -609,4 +628,53 @@ fn show_and_schema_reads() {
         "UPDATE information_schema.tables SET table_comment = 'x'",
         "DELETE FROM information_schema.tables",
     ]));
+}
+
+#[test]
+fn derived_writes() {
+    insta::assert_snapshot!(run(&[
+        // The foreign key must point to a parent row of the tenant: checked
+        // on the backend before the write is sent.
+        "INSERT INTO order_lines (order_id, qty) VALUES (7, 1)",
+        "INSERT INTO order_lines (order_id, qty) VALUES (7, 1), (8, 2), ('9', 3)",
+        "INSERT INTO order_lines (order_id, qty) VALUES (?, ?), (?, 1)",
+        "INSERT INTO order_lines SET order_id = 7, qty = 1",
+        "INSERT IGNORE INTO order_lines (order_id, qty) VALUES (7, 1)",
+        "INSERT INTO line_notes (line_id, body) VALUES (5, 'x')",
+        "UPDATE order_lines SET order_id = 99 WHERE id = 3",
+        "UPDATE order_lines SET order_id = ?, qty = ? WHERE id = ?",
+        "UPDATE order_lines l JOIN orders o ON o.id = l.order_id SET l.order_id = 5 WHERE o.total > 0",
+        // What cannot be checked is refused.
+        "INSERT INTO order_lines (qty) VALUES (1)",
+        "INSERT INTO order_lines VALUES (1, 7, 1)",
+        "INSERT INTO order_lines (order_id, qty) VALUES (NULL, 1)",
+        "INSERT INTO order_lines (order_id, qty) VALUES (7 + 1, 1)",
+        "INSERT INTO order_lines (order_id, qty) VALUES ((SELECT id FROM orders LIMIT 1), 1)",
+        "INSERT INTO order_lines (order_id, qty) SELECT id, 1 FROM orders",
+        "INSERT INTO order_lines (order_id, qty) VALUES (7, 1) ON DUPLICATE KEY UPDATE qty = 2",
+        "REPLACE INTO order_lines (order_id, qty) VALUES (7, 1)",
+        "UPDATE order_lines SET order_id = NULL WHERE id = 3",
+        "UPDATE order_lines SET order_id = order_id + 1",
+        "UPDATE order_lines l JOIN orders o ON o.id = l.order_id SET l.order_id = o.id",
+    ]));
+}
+
+#[test]
+fn parent_check_queries() {
+    let reg = registry();
+    let tenant = Tenant::One(TenantId::Int(42));
+    let ctx = Context { registry: &reg, tenant: &tenant, strict: false, mariadb: false };
+    let mut out = String::new();
+    for (parent, key, values) in [
+        ("orders", "id", vec!["7"]),
+        ("orders", "id", vec!["7", "'8'", "9"]),
+        // A parent that is itself derived is filtered through its own parent.
+        ("order_lines", "id", vec!["5"]),
+        ("app.audit_events", "id", vec!["1"]),
+    ] {
+        let values: Vec<String> = values.into_iter().map(String::from).collect();
+        let sql = tg_sql::parent_check_sql(&ctx, parent, key, &values);
+        out.push_str(&format!("{parent}.{key} IN ({})\n  => {sql:?}\n\n", values.join(", ")));
+    }
+    insta::assert_snapshot!(out);
 }

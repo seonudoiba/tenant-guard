@@ -27,11 +27,11 @@ in a major version. The details after the code are for people, and may change.
 | `system_schema` | 1142 (42000) | `information_schema`, `mysql`, `performance_schema` or `sys` in a tenant session |
 | `readonly_platform` | 1142 (42000) | A write in a `*:ro` session |
 | `forbidden_statement` | 1227 (42000) | DDL, `GRANT`, `CALL`, `LOCK TABLES`, `SET GLOBAL`, a `sql_mode` that changes how SQL is read, and other statements a tenant session may not run |
-| `tenant_mismatch` | 1105 (HY000) | An `INSERT` or `UPDATE` that sets the tenant column to another tenant, or a `?` that does so at execution |
+| `tenant_mismatch` | 1105 (HY000) | An `INSERT` or `UPDATE` that sets the tenant column to another tenant, or a `?` that does so at execution; or a derived table's key that isn't one of the tenant's parent rows |
 | `strict_conflict` | 1105 (HY000) | Strict mode: the statement already filters on another tenant |
 | `insert_without_columns` | 1105 (HY000) | `INSERT` into a tenant table without a column list |
 | `replace_into_tenant` | 1105 (HY000) | `REPLACE` into a tenant table |
-| `derived_write` | 1105 (HY000) | `INSERT` into a derived table, or a change of its foreign key (not supported yet) |
+| `derived_write` | 1105 (HY000) | A write to a derived table whose key can't be checked: `NULL`, an expression, `INSERT … SELECT`, `ON DUPLICATE KEY UPDATE`, `REPLACE`, or no key at all |
 | `cte_shadows_table` | 1105 (HY000) | A CTE named like a registered table |
 | `unhandled_relation` | 1105 (HY000) | A table appears where the rewriter can't add a filter |
 | `unknown_function` | 1105 (HY000) | A function that isn't built in (stored functions can read any table), or a MariaDB sequence function on MySQL |

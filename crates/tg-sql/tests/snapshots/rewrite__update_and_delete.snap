@@ -36,7 +36,7 @@ UPDATE order_lines SET qty = 2 WHERE id = 3
   => REWRITE UPDATE order_lines SET qty = 2 WHERE (id = 3) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)
 
 UPDATE order_lines SET order_id = 99 WHERE id = 3
-  => REFUSE derived_write: changing `order_id` of a derived table is not supported yet
+  => REWRITE UPDATE order_lines SET order_id = 99 WHERE (id = 3) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)  -- check parents orders.id IN (99)
 
 UPDATE orders SET total = (SELECT SUM(amount) FROM invoices WHERE invoices.order_id = orders.id)
   => REWRITE UPDATE orders SET total = (SELECT SUM(amount) FROM invoices WHERE (invoices.order_id = orders.id) AND invoices.tenant_id = 42) WHERE orders.tenant_id = 42

@@ -34,6 +34,8 @@ pub fn policy(cfg: &Config, base: &Path, previous: Option<Arc<ServerRsaKey>>) ->
         pinned: cfg.pinned_users()?,
         users: Users::new(users, rsa),
         client_tls: cfg.client_tls(base)?,
+        expiry_mode: cfg.policy.expiry_mode.into(),
+        platform_actors: cfg.policy.platform_actors.clone(),
     })
 }
 

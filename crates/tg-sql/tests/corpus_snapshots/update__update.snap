@@ -32,7 +32,7 @@ UPDATE order_lines SET qty = 3 WHERE id = 9
   => REWRITE UPDATE order_lines SET qty = 3 WHERE (id = 9) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)
 
 UPDATE order_lines SET order_id = 18 WHERE id = 9
-  => REFUSE derived_write: changing `order_id` of a derived table is not supported yet
+  => REWRITE UPDATE order_lines SET order_id = 18 WHERE (id = 9) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)  -- check parents orders.id IN (18)
 
 UPDATE tenants SET name = 'Acme Ltd' WHERE id = 42
   => REWRITE UPDATE tenants SET name = 'Acme Ltd' WHERE (id = 42) AND tenants.id = 42

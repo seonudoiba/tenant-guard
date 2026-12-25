@@ -5,4 +5,5 @@ expression: a.outcome
 Rewrite {
     sql: "SELECT * FROM orders WHERE orders.tenant_id = 'acme''; DROP TABLE x; --'",
     param_checks: [],
+    parent_checks: [],
 }

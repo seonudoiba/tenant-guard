@@ -93,8 +93,58 @@ pub enum Outcome {
         /// Zero-based indexes of `?` parameters that must equal the tenant id when
         /// the prepared statement is executed.
         param_checks: Vec<usize>,
+        /// Foreign keys the write sets on derived tables: each value must be the
+        /// key of a parent row the tenant can read, checked on the backend before
+        /// the write is sent (see [`parent_check_sql`]).
+        parent_checks: Vec<ParentCheck>,
     },
     Refuse(Refusal),
+}
+
+/// A foreign key value a write sets on a derived table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyValue {
+    /// A literal, as written in the statement.
+    Literal(String),
+    /// The zero-based index of a `?` parameter.
+    Param(usize),
+}
+
+/// The foreign key values one write sets on a derived table, and the parent
+/// they must point to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentCheck {
+    /// The parent table, as the registry names it.
+    pub parent: String,
+    /// The parent's key column.
+    pub parent_key: String,
+    pub values: Vec<KeyValue>,
+}
+
+/// The query that checks a [`ParentCheck`] given its values as SQL literals,
+/// rewritten for the session's tenant: it returns the number of values that
+/// are not the key of a parent row the tenant can read, so 0 means the write
+/// may go ahead. A parent that is itself derived is filtered through its own
+/// parent, as in a SELECT.
+pub fn parent_check_sql(ctx: &Context<'_>, parent: &str, parent_key: &str, values: &[String]) -> Result<String, Refusal> {
+    if values.is_empty() {
+        return Err(Refusal::new(Reason::DerivedWrite, "no foreign key values to check"));
+    }
+    let keys: Vec<String> = values.iter().map(|v| format!("SELECT {v} AS k")).collect();
+    let parent_sql: Vec<String> = parent.split('.').map(|p| ident(p).to_string()).collect();
+    let sql = format!(
+        "SELECT COUNT(*) FROM ({}) AS __tg_keys WHERE NOT EXISTS (SELECT 1 FROM {} AS __tg_parent WHERE __tg_parent.{} = __tg_keys.k)",
+        keys.join(" UNION "),
+        parent_sql.join("."),
+        ident(parent_key),
+    );
+    let ctx = Context { strict: false, ..*ctx };
+    match analyze(&sql, &ctx).outcome {
+        Outcome::Rewrite { sql, .. } => Ok(sql),
+        Outcome::Pass => Ok(sql),
+        Outcome::Refuse(r) => Err(r),
+        Outcome::Bind { .. } => Err(Refusal::new(Reason::DerivedWrite, "unexpected parent check")),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,12 +342,13 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
             }
         }
         Tenant::One(id) => match rewrite_for_tenant(&mut stmt, ctx, id) {
-            Ok(Outcome::Rewrite { sql, param_checks }) => Outcome::Rewrite {
+            Ok(Outcome::Rewrite { sql, param_checks, parent_checks }) => Outcome::Rewrite {
                 sql: match restore {
                     Some(r) => r.apply(sql),
                     None => sql,
                 },
                 param_checks,
+                parent_checks,
             },
             Ok(o) => o,
             Err(r) => Outcome::Refuse(r),
@@ -547,19 +598,16 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
         rw.changed = true;
     }
 
-    if !rw.changed {
-        if !rw.param_checks.is_empty() {
-            // Unchanged text but a placeholder must be checked at execute time.
-            return Ok(Outcome::Rewrite {
-                sql: stmt.to_string(),
-                param_checks: rw.param_indexes(&placeholders),
-            });
-        }
+    let parent_checks = rw.parent_checks(&placeholders);
+    if !rw.changed && rw.param_checks.is_empty() && parent_checks.is_empty() {
         return Ok(Outcome::Pass);
     }
+    // Unchanged text may still carry checks: a placeholder that must equal the
+    // tenant at execute time, or a parent key to look up before the write.
     Ok(Outcome::Rewrite {
         sql: stmt.to_string(),
         param_checks: rw.param_indexes(&placeholders),
+        parent_checks,
     })
 }
 
@@ -863,6 +911,11 @@ fn parse_expr(sql: &str) -> R<Expr> {
 }
 
 /// Does a literal equal the tenant id? `?` is accepted and checked at execute time.
+enum PendingKey {
+    Literal(String),
+    Param(Location),
+}
+
 enum LiteralCheck {
     Equal,
     Placeholder(Location),
@@ -902,6 +955,8 @@ struct Rewriter<'a> {
     /// Tables seen by the last `walk_twj`, for write checks.
     seen: Vec<TableRef>,
     param_checks: Vec<Location>,
+    /// (parent, parent key, values) for each write to a derived table's key.
+    parent_keys: Vec<(String, String, Vec<PendingKey>)>,
     changed: bool,
     alias_seq: usize,
     dummy: Query,
@@ -919,6 +974,7 @@ impl<'a> Rewriter<'a> {
             handled: HashMap::new(),
             seen: Vec::new(),
             param_checks: Vec::new(),
+            parent_keys: Vec::new(),
             changed: false,
             alias_seq: 0,
             dummy,
@@ -927,6 +983,77 @@ impl<'a> Rewriter<'a> {
 
     fn mark(&mut self, name: &ObjectName) {
         *self.handled.entry(name_key(name)).or_default() += 1;
+    }
+
+    fn parent_checks(&self, order: &HashMap<(u64, u64), usize>) -> Vec<ParentCheck> {
+        self.parent_keys
+            .iter()
+            .map(|(parent, parent_key, values)| ParentCheck {
+                parent: parent.clone(),
+                parent_key: parent_key.clone(),
+                values: values
+                    .iter()
+                    .filter_map(|v| match v {
+                        PendingKey::Literal(s) => Some(KeyValue::Literal(s.clone())),
+                        PendingKey::Param(l) => order.get(&(l.line, l.column)).map(|&i| KeyValue::Param(i)),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// A derived table's foreign key value: a literal or a parameter, checked
+    /// against the parent before the write is sent. NULL would leave the row
+    /// with no tenant; an expression cannot be checked.
+    fn key_value(&self, e: &Expr, table: &str, fk: &str) -> R<PendingKey> {
+        // The values decide the check: never cached as a plan.
+        note_literal();
+        let of = if table.is_empty() { "a derived table".to_owned() } else { format!("derived table `{table}`") };
+        let refuse = |why: &str| Err(Refusal::new(Reason::DerivedWrite, format!("`{fk}` of {of} {why}")));
+        let Expr::Value(v) = e else { return refuse("must be a literal or a parameter") };
+        match &v.value {
+            Value::Placeholder(_) => Ok(PendingKey::Param(v.span.start)),
+            Value::Number(..) | Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) => {
+                Ok(PendingKey::Literal(e.to_string()))
+            }
+            Value::Null => refuse("may not be NULL"),
+            _ => refuse("must be a literal or a parameter"),
+        }
+    }
+
+    /// The foreign key values an INSERT gives a derived table, one per row.
+    fn insert_key_values(&self, ins: &Insert, table: &str, fk: &str) -> R<Vec<PendingKey>> {
+        let fk_l = fk.to_ascii_lowercase();
+        if !ins.assignments.is_empty() {
+            let a = ins.assignments.iter().find(|a| assignment_columns(&a.target).any(|c| c == fk_l));
+            return match a {
+                Some(a) => Ok(vec![self.key_value(&a.value, table, fk)?]),
+                None => Err(Refusal::new(Reason::DerivedWrite, format!("INSERT into derived table `{table}` must set `{fk}`"))),
+            };
+        }
+        if ins.columns.is_empty() {
+            return Err(Refusal::new(
+                Reason::InsertWithoutColumns,
+                "INSERT into a derived table needs an explicit column list",
+            ));
+        }
+        let Some(pos) = ins.columns.iter().position(|c| last_ident(c).as_deref() == Some(fk_l.as_str())) else {
+            return Err(Refusal::new(Reason::DerivedWrite, format!("INSERT into derived table `{table}` must set `{fk}`")));
+        };
+        match ins.source.as_ref().map(|s| s.body.as_ref()) {
+            Some(SetExpr::Values(values)) => values
+                .rows
+                .iter()
+                .map(|row| match row.get(pos) {
+                    Some(e) => self.key_value(e, table, fk),
+                    None => Err(Refusal::new(Reason::Unsupported, "short VALUES row")),
+                })
+                .collect(),
+            _ => Err(Refusal::new(
+                Reason::DerivedWrite,
+                format!("INSERT ... SELECT into derived table `{table}` is not supported; insert the values"),
+            )),
+        }
     }
 
     fn param_indexes(&self, order: &HashMap<(u64, u64), usize>) -> Vec<usize> {
@@ -1228,11 +1355,23 @@ impl<'a> Rewriter<'a> {
                     Some(_) => return Err(Refusal::new(Reason::Unsupported, "ON CONFLICT")),
                 }
             }
-            TableKind::Derived { .. } => {
-                return Err(Refusal::new(
-                    Reason::DerivedWrite,
-                    format!("inserting into derived table `{name}` is not supported yet"),
-                ));
+            TableKind::Derived { parent, foreign_key, parent_key } => {
+                // No tenant column to guard a key conflict with, as INSERT does
+                // for tenant tables: the conflicting row may be another tenant's.
+                if ins.replace_into {
+                    return Err(Refusal::new(
+                        Reason::DerivedWrite,
+                        format!("REPLACE into derived table `{name}` can delete another tenant's row on a key conflict"),
+                    ));
+                }
+                if ins.on.is_some() {
+                    return Err(Refusal::new(
+                        Reason::DerivedWrite,
+                        format!("ON DUPLICATE KEY UPDATE on derived table `{name}` can change another tenant's row on a key conflict"),
+                    ));
+                }
+                let values = self.insert_key_values(ins, &name.to_string(), foreign_key)?;
+                self.parent_keys.push((parent.clone(), parent_key.clone(), values));
             }
             TableKind::Root { .. } => {
                 return Err(Refusal::new(Reason::RootInsertDelete, format!("`{name}`")));
@@ -1425,9 +1564,11 @@ impl<'a> Rewriter<'a> {
             Some(TableKind::Tenant { column }) if column.eq_ignore_ascii_case(col) => {
                 self.require_tenant_value(value, column)
             }
-            Some(TableKind::Derived { foreign_key, .. }) if foreign_key.eq_ignore_ascii_case(col) => Err(
-                Refusal::new(Reason::DerivedWrite, format!("changing `{col}` of a derived table is not supported yet")),
-            ),
+            Some(TableKind::Derived { parent, foreign_key, parent_key }) if foreign_key.eq_ignore_ascii_case(col) => {
+                let v = self.key_value(value, "", col)?;
+                self.parent_keys.push((parent.clone(), parent_key.clone(), vec![v]));
+                Ok(())
+            }
             Some(TableKind::Root { key, protected }) if key.eq_ignore_ascii_case(col) || protected.iter().any(|p| p == col) => {
                 Err(Refusal::new(Reason::RootProtectedColumn, format!("`{col}`")))
             }

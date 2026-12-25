@@ -54,7 +54,8 @@ rows.
 | `INSERT INTO sessions …` | Passes: shared table |
 | `INSERT INTO countries …` | Refused: `global_write` |
 | `INSERT INTO tenants …` | Refused: `root_insert_delete` |
-| `INSERT INTO order_lines …` | Refused: `derived_write` (not supported yet) |
+| `INSERT INTO order_lines (order_id, qty) VALUES (7, 1)` | Sent if order 7 is the tenant's: the proxy checks it on the backend first, else `tenant_mismatch`. With `?`, checked at each execute |
+| `INSERT INTO order_lines … SELECT …`, a `NULL` or computed `order_id`, `ON DUPLICATE KEY UPDATE`, `REPLACE` | Refused: `derived_write` |
 
 ## Updates and deletes
 
@@ -67,7 +68,7 @@ rows.
 | `UPDATE tenants SET name = 'New name'` | `… WHERE tenants.id = 42` |
 | `UPDATE tenants SET plan_id = 1` | Refused: `root_protected_column` |
 | `UPDATE order_lines SET qty = 2 WHERE id = 3` | Filtered with `EXISTS` through `orders` |
-| `UPDATE order_lines SET order_id = 99 …` | Refused: `derived_write` (not supported yet) |
+| `UPDATE order_lines SET order_id = 99 …` | Rows filtered as for any update; sent if order 99 is the tenant's, else `tenant_mismatch` |
 | `DELETE FROM orders` | `DELETE FROM orders WHERE orders.tenant_id = 42` |
 | `DELETE o FROM orders o JOIN customers c ON …` | Both tables filtered |
 | `DELETE FROM tenants WHERE id = 42` | Refused: `root_insert_delete` |
