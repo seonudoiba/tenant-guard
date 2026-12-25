@@ -84,6 +84,17 @@ has('an attribute for another tenant refuses the login', await error(connect('sh
   await c.end();
 }
 
+console.log('COM_CHANGE_USER:');
+{
+  // Not supported (a pool would use it to switch logins): refused with 1047,
+  // and the session goes on as it was.
+  const c = await connect('app', T1);
+  const timeout = new Promise((_, no) => setTimeout(() => no(new Error('no answer within 5 s')), 5000));
+  has('COM_CHANGE_USER is refused', await error(Promise.race([c.changeUser({ user: 'shop2', password: 'app-test-pw' }), timeout])), 'is not supported');
+  check('the session keeps its tenant after the refusal', [1], await tenants(c));
+  await c.end();
+}
+
 console.log('Audit log:');
 // The writer thread flushes when it has caught up.
 await new Promise((r) => setTimeout(r, 300));
