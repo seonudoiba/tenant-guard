@@ -65,3 +65,24 @@ jobs:
         run: |
           . tests/e2e/backend.sh
           docker logs "$DB_CONTAINER" 2>&1 | tail -100
+
+  bench:
+    name: Benchmark gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: mysqli, openssl
+          coverage: none
+      - run: cargo build --release --locked -p tenant-guard
+      # Added latency through the proxy on MySQL 8.0; fails if the p99 of the
+      # decision time on plan cache hits is over 300 µs (milestone M3).
+      - run: bash tests/e2e/bench.sh 3000
+        env:
+          TG_BENCH_MAX_P99_US: "300"

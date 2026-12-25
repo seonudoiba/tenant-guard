@@ -2,7 +2,11 @@
 # Added latency: the same statements directly against the database and through
 # tenant-guard, with and without the plan cache. TG_BACKEND=mariadb measures
 # MariaDB instead of MySQL (backend.sh). Test-only credentials.
-# Usage: [TG_BACKEND=mysql84|mariadb] tests/e2e/bench.sh [iterations]      (default 3000)
+# Usage: [TG_BACKEND=mysql84|mariadb] [TG_BENCH_MAX_P99_US=n] tests/e2e/bench.sh [iterations]   (default 3000)
+# With TG_BENCH_MAX_P99_US, exits 1 if the p99 of the proxy's decision time on
+# plan cache hits (tg_decision_seconds, read from its histogram buckets) is above
+# n microseconds: the gate the milestones set at 300 µs. The decision time is the
+# proxy's own work, so it does not move with network noise on a shared runner.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
@@ -58,7 +62,7 @@ RESULT=$("${PHP[@]}" "$HERE/bench.php" "$N" \
   "cache=33307:app:app-test-pw:$TOKEN" \
   "no cache=33308:app:app-test-pw:$TOKEN")
 for port in 39307 39308; do
-  curl -s "http://127.0.0.1:$port/metrics" | grep -E '^tg_decision_seconds_(sum|count)' > "$WORK/metrics.$port" || true
+  curl -s "http://127.0.0.1:$port/metrics" | grep -E '^tg_decision_seconds_' > "$WORK/metrics.$port" || true
 done
 db < "$HERE/seed.sql"
 
@@ -66,13 +70,15 @@ db < "$HERE/seed.sql"
 [$_, $n, $r, $mc, $mu, $backend] = $argv;
 $r = json_decode($r, true);
 printf("%s, %d iterations, interleaved. Round trip from PHP, microseconds.\n\n", $backend, $n);
-printf("%-20s | %-17s | %-17s %-15s | %-17s %-15s\n", "", "direct", "through proxy", "added", "proxy, no cache", "added");
-printf("%-20s | %8s %8s | %8s %8s %7s %7s | %8s %8s %7s %7s\n", "statement", "p50", "p99", "p50", "p99", "p50", "p90", "p50", "p99", "p50", "p90");
+printf("%-20s | %-17s | %-17s %-23s | %-17s %-23s\n", "", "direct", "through proxy", "added", "proxy, no cache", "added");
+printf("%-20s | %8s %8s | %8s %8s %7s %7s %7s | %8s %8s %7s %7s %7s\n", "statement", "p50", "p99", "p50", "p99", "p50", "p90", "p99", "p50", "p99", "p50", "p90", "p99");
 foreach ($r as $q => $v) {
   $d = $v["direct"]; $c = $v["cache"]; $u = $v["no cache"];
-  printf("%-20s | %8.0f %8.0f | %8.0f %8.0f %7.0f %7.0f | %8.0f %8.0f %7.0f %7.0f\n", $q,
-    $d["p50"], $d["p99"], $c["p50"], $c["p99"], $c["added_p50"], $c["added_p90"],
-    $u["p50"], $u["p99"], $u["added_p50"], $u["added_p90"]);
+  // Added p99: the difference of the p99s (a per-iteration p99 of differences
+  // mostly measures the noise of two round trips).
+  printf("%-20s | %8.0f %8.0f | %8.0f %8.0f %7.0f %7.0f %7.0f | %8.0f %8.0f %7.0f %7.0f %7.0f\n", $q,
+    $d["p50"], $d["p99"], $c["p50"], $c["p99"], $c["added_p50"], $c["added_p90"], $c["p99"] - $d["p99"],
+    $u["p50"], $u["p99"], $u["added_p50"], $u["added_p90"], $u["p99"] - $d["p99"]);
 }
 $mean = function ($f) {
   preg_match_all("/^tg_decision_seconds_(sum|count)\\{cache=\"(\\w+)\"\\} (\\S+)/m", file_get_contents($f), $m, PREG_SET_ORDER);
@@ -82,4 +88,20 @@ $mean = function ($f) {
 };
 echo "\nMean decision time inside the proxy (tg_decision_seconds):\n";
 echo "  with cache:    ", $mean($mc), "\n  without cache: ", $mean($mu), "\n";
-' "$N" "$RESULT" "$WORK/metrics.39307" "$WORK/metrics.39308" "$TG_BACKEND"
+// The smallest bucket bound that holds 99 % of the cache hits.
+preg_match_all("/^tg_decision_seconds_bucket\\{cache=\"hit\",le=\"([^\"]+)\"\\} (\\d+)/m", file_get_contents($mc), $m, PREG_SET_ORDER);
+$total = 0; foreach ($m as $x) { if ($x[1] === "+Inf") $total = (int) $x[2]; }
+$p99 = INF;
+foreach ($m as $x) { if ($x[1] !== "+Inf" && $total > 0 && (int) $x[2] >= 0.99 * $total) { $p99 = min($p99, 1e6 * (float) $x[1]); } }
+printf("  p99 on cache hits: <= %s µs (%d hits)\n", is_finite($p99) ? round($p99) : "inf", $total);
+file_put_contents($argv[6], is_finite($p99) ? (string) round($p99) : "inf");
+' "$N" "$RESULT" "$WORK/metrics.39307" "$WORK/metrics.39308" "$TG_BACKEND" "$WORK/p99"
+
+P99=$(cat "$WORK/p99")
+if [ -n "${TG_BENCH_MAX_P99_US:-}" ]; then
+  if [ "$P99" = inf ] || [ "$P99" -gt "$TG_BENCH_MAX_P99_US" ]; then
+    echo "FAIL  p99 decision time on cache hits is above ${TG_BENCH_MAX_P99_US} µs (<= $P99 µs)"
+    exit 1
+  fi
+  echo "PASS  p99 decision time on cache hits <= $P99 µs, within ${TG_BENCH_MAX_P99_US} µs"
+fi
