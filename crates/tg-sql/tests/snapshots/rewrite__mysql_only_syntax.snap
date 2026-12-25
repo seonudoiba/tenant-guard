@@ -1,0 +1,45 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"UPDATE IGNORE orders SET status = 'x' WHERE id = 1\",\n\"UPDATE LOW_PRIORITY IGNORE orders SET status = 'x'\",\n\"UPDATE /*+ NO_ICP(orders) */ LOW_PRIORITY orders SET status = 'x'\",\n\"DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE id = 1\",\n\"DELETE IGNORE o FROM orders o JOIN customers c ON c.id = o.customer_id\",\n\"UPDATE IGNORE platform_users SET email = 'x'\",\n\"UPDATE IGNORE tenants SET plan_id = 1\",\n\"UPDATE orders o, customers c SET o.status = c.name WHERE c.id = o.customer_id\",\n\"UPDATE orders o, platform_users p SET o.status = p.email\",\n\"UPDATE orders, countries SET orders.status = countries.name\",\n\"SELECT * FROM orders WHERE id = 1 LOCK IN SHARE MODE\",\n\"SELECT * FROM orders WHERE id IN (SELECT order_id FROM order_lines) LOCK IN SHARE MODE;\",\n\"SELECT * FROM platform_users LOCK IN SHARE MODE\",\n\"SELECT 'LOCK IN SHARE MODE' FROM orders\",])"
+---
+UPDATE IGNORE orders SET status = 'x' WHERE id = 1
+  => REWRITE UPDATE IGNORE orders SET status = 'x' WHERE (id = 1) AND orders.tenant_id = 42
+
+UPDATE LOW_PRIORITY IGNORE orders SET status = 'x'
+  => REWRITE UPDATE LOW_PRIORITY IGNORE orders SET status = 'x' WHERE orders.tenant_id = 42
+
+UPDATE /*+ NO_ICP(orders) */ LOW_PRIORITY orders SET status = 'x'
+  => REWRITE UPDATE /*+ NO_ICP(orders) */ LOW_PRIORITY orders SET status = 'x' WHERE orders.tenant_id = 42
+
+DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE id = 1
+  => REWRITE DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE (id = 1) AND orders.tenant_id = 42
+
+DELETE IGNORE o FROM orders o JOIN customers c ON c.id = o.customer_id
+  => REWRITE DELETE IGNORE o FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.tenant_id = 42 AND c.org_id = 42
+
+UPDATE IGNORE platform_users SET email = 'x'
+  => REFUSE deny_table: `platform_users`
+
+UPDATE IGNORE tenants SET plan_id = 1
+  => REFUSE root_protected_column: `plan_id`
+
+UPDATE orders o, customers c SET o.status = c.name WHERE c.id = o.customer_id
+  => REWRITE UPDATE orders o CROSS JOIN customers c SET o.status = c.name WHERE (c.id = o.customer_id) AND o.tenant_id = 42 AND c.org_id = 42
+
+UPDATE orders o, platform_users p SET o.status = p.email
+  => REFUSE deny_table: `platform_users`
+
+UPDATE orders, countries SET orders.status = countries.name
+  => REWRITE UPDATE orders CROSS JOIN countries SET orders.status = countries.name WHERE orders.tenant_id = 42
+
+SELECT * FROM orders WHERE id = 1 LOCK IN SHARE MODE
+  => REWRITE SELECT * FROM orders WHERE (id = 1) AND orders.tenant_id = 42 LOCK IN SHARE MODE
+
+SELECT * FROM orders WHERE id IN (SELECT order_id FROM order_lines) LOCK IN SHARE MODE;
+  => REWRITE SELECT * FROM orders WHERE (id IN (SELECT order_id FROM order_lines WHERE EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42))) AND orders.tenant_id = 42 LOCK IN SHARE MODE
+
+SELECT * FROM platform_users LOCK IN SHARE MODE
+  => REFUSE deny_table: `platform_users`
+
+SELECT 'LOCK IN SHARE MODE' FROM orders
+  => REWRITE SELECT 'LOCK IN SHARE MODE' FROM orders WHERE orders.tenant_id = 42

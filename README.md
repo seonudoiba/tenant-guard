@@ -525,11 +525,11 @@ server reports `NO_BACKSLASH_ESCAPES`.
 | MySQL 8.0, 8.4, 9.x | PHP mysqli and PDO, Python PyMySQL and mysqlclient, Node.js mysql2, Go go-sql-driver, Java Connector/J and MariaDB Connector/J, Ruby mysql2 |
 | MariaDB 10.11, 11.4 | |
 
-The end-to-end tests run today against MySQL 8 and MariaDB 11.4
-(`TG_BACKEND=mariadb tests/e2e/run.sh`). The clients are PHP mysqli, the `mysql`
+The end-to-end tests run today against MySQL 8.0, MySQL 8.4 and MariaDB 11.4
+(`TG_BACKEND=mysql84` or `TG_BACKEND=mariadb tests/e2e/run.sh`). The clients are PHP mysqli, the `mysql`
 command-line client and the `mariadb` command-line client (`tests/e2e/cli.sh`). In
-a tenant session the command-line clients can run queries, `SHOW TABLES` and piped
-scripts. Listed MariaDB sequences work (`NEXTVAL`, `NEXT VALUE FOR`, `LASTVAL`),
+a tenant session the command-line clients can run queries, `SHOW TABLES`,
+`SHOW WARNINGS`, `SHOW FULL FIELDS` and piped scripts. Listed MariaDB sequences work (`NEXTVAL`, `NEXT VALUE FOR`, `LASTVAL`),
 and so do per-tenant ones, including `SETVAL`.
 MariaDB-only syntax the parser does not read is refused, not passed:
 `SET STATEMENT … FOR`, `FOR SYSTEM_TIME` and `TABLE t`.

@@ -16,7 +16,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ContextModifier, Delete, Expr, FromTable, Ident,
     Insert, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OnInsert, Query, Select,
-    SelectItem, Set, SetExpr, ShowStatementFilter, ShowStatementFilterPosition, ShowStatementOptions,
+    SelectItem, Set, SetExpr, ShowCreateObject, ShowStatementFilter, ShowStatementFilterPosition, ShowStatementOptions,
     Statement, TableFactor, TableObject, TableWithJoins, Update, Use,
     Value, VisitMut, VisitorMut, visit_expressions, visit_relations,
 };
@@ -26,6 +26,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 use tg_policy::{Lookup, Registry, TableKind, Tenant, TenantId};
 
+use crate::compat;
 use crate::functions;
 use crate::sequence;
 use crate::refusal::{Reason, Refusal};
@@ -208,6 +209,13 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
     }
     let normalized = sequence::normalize(sql);
     let sql = normalized.as_deref().unwrap_or(sql);
+    // MySQL syntax the parser cannot read; put back into a rewrite below. A
+    // statement that passes is sent as the client wrote it.
+    let compat = compat::normalize(sql);
+    let (sql, restore) = match &compat {
+        Some((s, r)) => (s.as_str(), Some(r)),
+        None => (sql, None),
+    };
     let mut stmts = match parse_statements(sql) {
         Ok(s) => s,
         Err(e) => {
@@ -253,6 +261,16 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
         };
     }
 
+    // SHOW forms sqlparser reads only loosely (it drops LIMIT counts and
+    // COUNT(*)): decided on the tokens. Any SHOW is a read, so `*:ro` passes it.
+    if let (Statement::ShowVariable { .. }, Tenant::One(_)) = (&stmt, ctx.tenant) {
+        let outcome = match show_by_tokens(sql, ctx) {
+            Ok(()) => Outcome::Pass,
+            Err(r) => Outcome::Refuse(r),
+        };
+        return Analysis { kind, outcome, tables: vec![] };
+    }
+
     let mut tables = relation_keys(&stmt);
     // Sequences count as tables for the audit log and for sessions with no
     // tenant bound yet.
@@ -274,6 +292,13 @@ pub fn analyze(sql: &str, ctx: &Context<'_>) -> Analysis {
             }
         }
         Tenant::One(id) => match rewrite_for_tenant(&mut stmt, ctx, id) {
+            Ok(Outcome::Rewrite { sql, param_checks }) => Outcome::Rewrite {
+                sql: match restore {
+                    Some(r) => r.apply(sql),
+                    None => sql,
+                },
+                param_checks,
+            },
             Ok(o) => o,
             Err(r) => Outcome::Refuse(r),
         },
@@ -299,7 +324,10 @@ fn kind_of(stmt: &Statement) -> StatementKind {
         | Statement::ShowStatus { .. }
         | Statement::ShowCollation { .. }
         | Statement::ShowCharset(_)
-        | Statement::ShowTables { .. } => StatementKind::Show,
+        | Statement::ShowTables { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowVariable { .. } => StatementKind::Show,
         Statement::Use(_) => StatementKind::Use,
         _ => StatementKind::Other,
     }
@@ -484,6 +512,24 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
             // Nothing in it reads rows; the table list is the same for every tenant.
             return Ok(Outcome::Pass);
         }
+        // Schema, not rows: the same for every tenant. Rails reads a model's
+        // columns with SHOW FULL FIELDS FROM t.
+        Statement::ShowColumns { extended: false, show_options, .. } => {
+            show_columns_ok(ctx, show_options)?;
+            return Ok(Outcome::Pass);
+        }
+        Statement::ShowCreate { obj_type: ShowCreateObject::Table, obj_name } => {
+            let (schema, table) = split_name(obj_name)?;
+            schema_object_ok(ctx, schema, table)?;
+            return Ok(Outcome::Pass);
+        }
+        // Read on the tokens in analyze(); anything that gets here is refused.
+        Statement::ShowColumns { .. } | Statement::ShowCreate { .. } | Statement::ShowVariable { .. } => {
+            return Err(Refusal::new(
+                Reason::ForbiddenStatement,
+                "statement is not allowed in a tenant session",
+            ));
+        }
         _ => match kind_of(stmt) {
             StatementKind::Transaction | StatementKind::Show => {}
             _ => {
@@ -517,19 +563,14 @@ fn rewrite_for_tenant(stmt: &mut Statement, ctx: &Context<'_>, id: &TenantId) ->
     })
 }
 
-/// `SHOW [FULL] TABLES [{FROM | IN} db] [LIKE 'pattern']` in a tenant session:
-/// only a guarded database, and no `WHERE`, which could hold a subquery.
+/// `SHOW [FULL] TABLES [{FROM | IN} db] [LIKE 'pattern' | WHERE expr]` in a
+/// tenant session: only a guarded database; see [`show_filter_ok`] for WHERE.
 fn show_tables_ok(ctx: &Context<'_>, non_mysql: bool, o: &ShowStatementOptions) -> R<()> {
     let refuse = |why: &str| Err(Refusal::new(Reason::ForbiddenStatement, why.to_owned()));
     if non_mysql || o.starts_with.is_some() || o.limit.is_some() || o.limit_from.is_some() {
         return refuse("only SHOW [FULL] TABLES [FROM db] [LIKE 'pattern'] is allowed");
     }
-    match &o.filter_position {
-        None
-        | Some(ShowStatementFilterPosition::Infix(ShowStatementFilter::Like(_)))
-        | Some(ShowStatementFilterPosition::Suffix(ShowStatementFilter::Like(_))) => {}
-        Some(_) => return refuse("SHOW TABLES may filter only with LIKE"),
-    }
+    show_filter_ok(ctx, o, "SHOW TABLES")?;
     if let Some(show_in) = &o.show_in {
         let Some(name) = &show_in.parent_name else {
             return refuse("SHOW TABLES needs a database name after FROM");
@@ -545,9 +586,152 @@ fn show_tables_ok(ctx: &Context<'_>, non_mysql: bool, o: &ShowStatementOptions) 
     Ok(())
 }
 
+/// The filter of a SHOW: `LIKE`, or a `WHERE` with no subquery and only
+/// built-in functions. A subquery or a stored function could read rows, and
+/// whether the SHOW returns anything would tell the client what they hold.
+fn show_filter_ok(ctx: &Context<'_>, o: &ShowStatementOptions, what: &str) -> R<()> {
+    let filter = match &o.filter_position {
+        Some(ShowStatementFilterPosition::Infix(f) | ShowStatementFilterPosition::Suffix(f)) => f,
+        None => return Ok(()),
+    };
+    match filter {
+        ShowStatementFilter::Like(_) => Ok(()),
+        ShowStatementFilter::Where(e) => {
+            // Any query inside: a subquery, EXISTS, IN (SELECT ...), ANY (...).
+            struct AnyQuery;
+            impl sqlparser::ast::Visitor for AnyQuery {
+                type Break = ();
+                fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+                    ControlFlow::Break(())
+                }
+            }
+            if sqlparser::ast::Visit::visit(e, &mut AnyQuery).is_break() {
+                return Err(Refusal::new(Reason::ForbiddenStatement, format!("{what} WHERE may not hold a subquery")));
+            }
+            check_functions(e, ctx.mariadb)
+        }
+        _ => Err(Refusal::new(Reason::ForbiddenStatement, format!("{what} may filter only with LIKE or WHERE"))),
+    }
+}
+
+/// `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} t [{FROM | IN} db] [LIKE | WHERE]`
+/// for a table in the registry.
+fn show_columns_ok(ctx: &Context<'_>, o: &ShowStatementOptions) -> R<()> {
+    if o.starts_with.is_some() || o.limit.is_some() || o.limit_from.is_some() {
+        return Err(Refusal::new(Reason::ForbiddenStatement, "only SHOW [FULL] COLUMNS FROM t [FROM db] [LIKE | WHERE]"));
+    }
+    show_filter_ok(ctx, o, "SHOW COLUMNS")?;
+    let Some(name) = o.show_in.as_ref().and_then(|i| i.parent_name.as_ref()) else {
+        return Err(Refusal::new(Reason::ForbiddenStatement, "SHOW COLUMNS needs a table"));
+    };
+    let (schema, table) = split_name(name)?;
+    schema_object_ok(ctx, schema, table)
+}
+
+/// The schema of a table may be shown if a tenant may read the table at all:
+/// it is in the registry, in a guarded database, and not `deny`.
+fn schema_object_ok(ctx: &Context<'_>, schema: Option<&str>, table: &str) -> R<()> {
+    let name = schema.map_or_else(|| format!("`{table}`"), |s| format!("`{s}.{table}`"));
+    match ctx.registry.lookup(schema, table) {
+        Lookup::Known(TableKind::Deny) => Err(Refusal::new(Reason::DenyTable, name)),
+        Lookup::Known(_) => Ok(()),
+        Lookup::Unknown => Err(Refusal::new(Reason::UnknownTable, format!("{name} is not in the registry"))),
+        Lookup::ForeignSchema => Err(Refusal::new(Reason::ForeignSchema, name)),
+        Lookup::SystemSchema => Err(Refusal::new(Reason::SystemSchema, name)),
+    }
+}
+
+/// SHOW statements sqlparser reads only loosely, decided on the tokens:
+/// - `SHOW {WARNINGS | ERRORS} [LIMIT [offset,] n]` and `SHOW COUNT(*) {WARNINGS |
+///   ERRORS}`: about this session's last statement. Hibernate's driver sends
+///   SHOW WARNINGS whenever a statement leaves warnings.
+/// - `SHOW [EXTENDED] {INDEX | INDEXES | KEYS} {FROM | IN} t [{FROM | IN} db]`, for a
+///   table in the registry (no WHERE).
+fn show_by_tokens(sql: &str, ctx: &Context<'_>) -> R<()> {
+    let refuse = || Err(Refusal::new(Reason::ForbiddenStatement, "statement is not allowed in a tenant session"));
+    let Ok(tokens) = Tokenizer::new(&MySqlDialect {}, sql).tokenize() else { return refuse() };
+    let mut t: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF)).collect();
+    if matches!(t.last(), Some(Token::SemiColon)) {
+        t.pop();
+    }
+    let kw = |i: usize, words: &[&str]| {
+        matches!(t.get(i), Some(Token::Word(w)) if w.quote_style.is_none() && words.iter().any(|x| w.value.eq_ignore_ascii_case(x)))
+    };
+    let num = |i: usize| matches!(t.get(i), Some(Token::Number(..)));
+    let name = |i: usize| match t.get(i) {
+        Some(Token::Word(w)) => Some(w.value.as_str()),
+        _ => None,
+    };
+    if !kw(0, &["SHOW"]) {
+        return refuse();
+    }
+    let diag = ["WARNINGS", "ERRORS"];
+    // SHOW COUNT(*) WARNINGS
+    if kw(1, &["COUNT"])
+        && matches!(t.get(2), Some(Token::LParen))
+        && matches!(t.get(3), Some(Token::Mul))
+        && matches!(t.get(4), Some(Token::RParen))
+        && kw(5, &diag)
+        && t.len() == 6
+    {
+        return Ok(());
+    }
+    // SHOW WARNINGS [LIMIT [offset,] n]
+    if kw(1, &diag) {
+        let ok = match t.len() {
+            2 => true,
+            4 => kw(2, &["LIMIT"]) && num(3),
+            6 => kw(2, &["LIMIT"]) && num(3) && matches!(t.get(4), Some(Token::Comma)) && num(5),
+            _ => false,
+        };
+        return if ok { Ok(()) } else { refuse() };
+    }
+    // SHOW [EXTENDED] {INDEX | INDEXES | KEYS} {FROM | IN} t[.x] [{FROM | IN} db]
+    let mut i = 1;
+    if kw(i, &["EXTENDED"]) {
+        i += 1;
+    }
+    if !(kw(i, &["INDEX", "INDEXES", "KEYS"]) && kw(i + 1, &["FROM", "IN"])) {
+        return refuse();
+    }
+    let Some(first) = name(i + 2) else { return refuse() };
+    let (schema, table) = match (t.get(i + 3), name(i + 4)) {
+        (None, _) => (None, first),
+        (Some(Token::Period), Some(table)) if t.len() == i + 5 => (Some(first), table),
+        (Some(Token::Word(_)), Some(db)) if kw(i + 3, &["FROM", "IN"]) && t.len() == i + 5 => (Some(db), first),
+        _ => return refuse(),
+    };
+    schema_object_ok(ctx, schema, table)
+}
+
+/// `information_schema` views that describe the schema, not the rows, read
+/// without a tenant filter: ORMs and migration tools look up tables, columns
+/// and keys in them. Not PROCESSLIST (other sessions' statements), the INNODB_*
+/// views, or COLUMN_STATISTICS (histograms hold column values).
+const INFORMATION_SCHEMA_READABLE: &[&str] = &[
+    "schemata",
+    "tables",
+    "columns",
+    "statistics",
+    "key_column_usage",
+    "table_constraints",
+    "referential_constraints",
+    "check_constraints",
+    "character_sets",
+    "collations",
+    "collation_character_set_applicability",
+    "engines",
+];
+
+fn information_schema_readable(name: &ObjectName) -> bool {
+    matches!(split_name(name), Ok((Some(s), t))
+        if s.eq_ignore_ascii_case("information_schema")
+            && INFORMATION_SCHEMA_READABLE.iter().any(|r| t.eq_ignore_ascii_case(r)))
+}
+
 /// Only built-in functions may be called: a stored function can read any table.
 /// On MariaDB the sequence functions are built in (and checked by `sequence`).
-fn check_functions(stmt: &Statement, mariadb: bool) -> R<()> {
+fn check_functions<V: sqlparser::ast::Visit>(stmt: &V, mariadb: bool) -> R<()> {
     let flow = visit_expressions(stmt, |e| {
         if let Expr::Function(f) = e {
             let ok = match f.name.0.as_slice() {
@@ -949,6 +1133,8 @@ impl<'a> Rewriter<'a> {
                 let lookup = self.reg.lookup(schema, table);
                 let kind = match lookup {
                     Lookup::Known(k) => Some(k.clone()),
+                    // Read like a global table, and never written.
+                    Lookup::SystemSchema if information_schema_readable(name) => Some(TableKind::Global),
                     _ => None,
                 };
                 self.seen.push(TableRef { qual, kind });
@@ -978,6 +1164,7 @@ impl<'a> Rewriter<'a> {
             Lookup::ForeignSchema => {
                 return Err(Refusal::new(Reason::ForeignSchema, format!("`{name}` is in an unguarded schema")));
             }
+            Lookup::SystemSchema if information_schema_readable(name) => return Ok(vec![]),
             Lookup::SystemSchema => {
                 return Err(Refusal::new(Reason::SystemSchema, format!("`{name}`")));
             }

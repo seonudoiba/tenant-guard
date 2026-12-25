@@ -51,7 +51,13 @@ The guarantee covers every statement the proxy forwards from a tenant session:
 - **Side channels.** Timing, error messages that reveal whether a key exists,
   `AUTO_INCREMENT` gaps, and the table list (`SHOW TABLES` is the same for every
   tenant) can reveal facts about other tenants. Their rows can't be read this
-  way.
+  way. Tenant sessions may also read the schema: `SHOW COLUMNS`, `SHOW INDEX`,
+  `SHOW CREATE TABLE` and the `information_schema` views that describe tables
+  and keys. These show row estimates and `AUTO_INCREMENT` counters for the
+  whole table, as `LAST_INSERT_ID()` already does. A statement's warnings and
+  errors (`SHOW WARNINGS`, and the error a statement fails with) can quote a
+  value from a row the server looked at before the tenant filter ruled it out;
+  the threat model assumes the application isn't trying to read them.
 - **Denial of service** by one tenant, such as an expensive query. tenant-guard
   doesn't limit query cost.
 - **Mistakes in the registry.** The proxy trusts the registry. A tenant table

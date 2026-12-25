@@ -529,3 +529,84 @@ fn sequences() {
     }
     insta::assert_snapshot!(out);
 }
+
+#[test]
+fn mysql_only_syntax() {
+    insta::assert_snapshot!(run(&[
+        // Modifiers go back after the verb (and after an optimizer hint).
+        "UPDATE IGNORE orders SET status = 'x' WHERE id = 1",
+        "UPDATE LOW_PRIORITY IGNORE orders SET status = 'x'",
+        "UPDATE /*+ NO_ICP(orders) */ LOW_PRIORITY orders SET status = 'x'",
+        "DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE id = 1",
+        "DELETE IGNORE o FROM orders o JOIN customers c ON c.id = o.customer_id",
+        "UPDATE IGNORE platform_users SET email = 'x'",
+        "UPDATE IGNORE tenants SET plan_id = 1",
+        // Comma-separated tables become CROSS JOIN; every table is filtered.
+        "UPDATE orders o, customers c SET o.status = c.name WHERE c.id = o.customer_id",
+        "UPDATE orders o, platform_users p SET o.status = p.email",
+        "UPDATE orders, countries SET orders.status = countries.name",
+        // LOCK IN SHARE MODE goes back at the end.
+        "SELECT * FROM orders WHERE id = 1 LOCK IN SHARE MODE",
+        "SELECT * FROM orders WHERE id IN (SELECT order_id FROM order_lines) LOCK IN SHARE MODE;",
+        "SELECT * FROM platform_users LOCK IN SHARE MODE",
+        "SELECT 'LOCK IN SHARE MODE' FROM orders",
+    ]));
+}
+
+#[test]
+fn show_and_schema_reads() {
+    insta::assert_snapshot!(run(&[
+        // This session's own diagnostics.
+        "SHOW WARNINGS",
+        "show warnings limit 5",
+        "SHOW WARNINGS LIMIT 2, 5",
+        "SHOW COUNT(*) WARNINGS",
+        "SHOW ERRORS",
+        "SHOW WARNINGS LIMIT (SELECT 1)",
+        "SHOW WARNINGS WHERE Level = 'Note'",
+        "SHOW PROCESSLIST",
+        "SHOW FULL PROCESSLIST",
+        "SHOW ENGINE INNODB STATUS",
+        "SHOW GRANTS",
+        "SHOW BINLOG EVENTS",
+        "SHOW STATUS LIKE 'Threads%'",
+        // A registry table's columns, keys and definition.
+        "SHOW FULL FIELDS FROM orders",
+        "SHOW FULL COLUMNS FROM `orders` FROM app LIKE 'id%'",
+        "SHOW COLUMNS FROM app.order_lines WHERE Field = 'qty'",
+        "SHOW COLUMNS FROM orders WHERE Field IN (SELECT status FROM orders WHERE tenant_id = 7)",
+        "SHOW COLUMNS FROM orders WHERE leak(Field)",
+        "SHOW COLUMNS FROM platform_users",
+        "SHOW COLUMNS FROM other_db.orders",
+        "SHOW COLUMNS FROM mysql.user",
+        "SHOW COLUMNS FROM unknown_table",
+        "SHOW INDEX FROM orders",
+        "SHOW KEYS FROM `orders` FROM app",
+        "SHOW INDEXES IN app.orders",
+        "SHOW EXTENDED INDEX FROM orders",
+        "SHOW INDEX FROM platform_users",
+        "SHOW INDEX FROM orders WHERE Key_name = 'PRIMARY'",
+        "SHOW INDEX FROM orders FROM other_db",
+        "SHOW CREATE TABLE orders",
+        "SHOW CREATE TABLE app.countries",
+        "SHOW CREATE TABLE platform_users",
+        "SHOW CREATE VIEW orders",
+        "SHOW CREATE PROCEDURE p",
+        // SHOW TABLES WHERE without a subquery.
+        "SHOW FULL TABLES WHERE table_type = 'BASE TABLE'",
+        "SHOW TABLES WHERE Tables_in_app IN (SELECT status FROM orders)",
+        "SHOW TABLES WHERE EXISTS (SELECT 1 FROM orders WHERE total > 100)",
+        // information_schema views of the schema, unfiltered; nothing else there.
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
+        "SELECT column_name FROM information_schema.statistics WHERE index_name = 'PRIMARY' AND table_schema = database() AND table_name = 'orders'",
+        "SELECT table_name FROM (SELECT * FROM information_schema.tables WHERE table_schema = database()) _subquery WHERE _subquery.table_type = 'BASE TABLE' AND _subquery.table_name = 'orders'",
+        "SELECT t.TABLE_NAME, o.id FROM information_schema.TABLES t JOIN orders o ON o.status = t.TABLE_NAME",
+        "SELECT * FROM information_schema.PROCESSLIST",
+        "SELECT * FROM information_schema.innodb_trx",
+        "SELECT * FROM information_schema.column_statistics",
+        "SELECT * FROM performance_schema.events_statements_history",
+        "SELECT * FROM mysql.user",
+        "UPDATE information_schema.tables SET table_comment = 'x'",
+        "DELETE FROM information_schema.tables",
+    ]));
+}

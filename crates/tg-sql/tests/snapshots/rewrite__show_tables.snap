@@ -24,19 +24,19 @@ SHOW TABLES FROM information_schema
   => REFUSE foreign_schema: schema `information_schema` is not guarded
 
 SHOW TABLES WHERE Tables_in_app IN (SELECT name FROM customers)
-  => REFUSE forbidden_statement: SHOW TABLES may filter only with LIKE
+  => REFUSE forbidden_statement: SHOW TABLES WHERE may not hold a subquery
 
 SHOW TABLES WHERE Tables_in_app = 'orders'
-  => REFUSE forbidden_statement: SHOW TABLES may filter only with LIKE
+  => PASS
 
 SHOW VARIABLES WHERE Value IN (SELECT name FROM customers)
   => REFUSE unhandled_relation: `customers` appears in a position the rewriter does not understand
 
 SHOW COLUMNS FROM orders
-  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+  => PASS
 
 SHOW CREATE TABLE orders
-  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+  => PASS
 
 SHOW DATABASES
   => REFUSE forbidden_statement: statement is not allowed in a tenant session

@@ -122,6 +122,26 @@ tenant_checks() {
     "$(echo "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED;" | app)"
   check "an expression that adds ANSI_QUOTES is caught once it has run" "sql_mode has ANSI_QUOTES" \
     "$(echo "SET @__tenant='$T1'; SET @@sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES'); $ORACLE_LEAK" | app)"
+  # MySQL syntax the parser cannot read, taken out and put back (compat.rs).
+  check "UPDATE IGNORE changes only the tenant's rows" "^$d1\$" \
+    "$(echo "SET @__tenant='$T1'; UPDATE IGNORE orders SET total = total + 1; SELECT ROW_COUNT(); UPDATE IGNORE orders SET total = total - 1;" | app)"
+  local joined
+  joined=$(db -N -e "SELECT COUNT(*) FROM app.orders o JOIN app.customers c ON c.id = o.customer_id WHERE o.tenant_id = 1 AND c.org_id = 1")
+  check "UPDATE a, b (comma join) changes only the tenant's rows" "^$joined\$" \
+    "$(echo "SET @__tenant='$T1'; UPDATE orders o, customers c SET o.total = o.total + 1 WHERE c.id = o.customer_id; SELECT ROW_COUNT(); UPDATE orders o, customers c SET o.total = o.total - 1 WHERE c.id = o.customer_id;" | app)"
+  check "SELECT ... LOCK IN SHARE MODE is filtered" "^$d1\$" \
+    "$(echo "SET @__tenant='$T1'; SELECT COUNT(*) FROM orders LOCK IN SHARE MODE;" | app)"
+  # Statements ORMs send that read the schema or the session's diagnostics.
+  check "SHOW WARNINGS after a statement with a warning" 'Truncated incorrect' \
+    "$(echo "SET @__tenant='$T1'; SELECT CAST('x' AS SIGNED); SHOW WARNINGS;" | app)"
+  check "SHOW FULL FIELDS FROM a tenant table" 'tenant_id' \
+    "$(echo "SET @__tenant='$T1'; SHOW FULL FIELDS FROM orders;" | app)"
+  check "SHOW FULL FIELDS FROM a deny table refused" 'deny_table' \
+    "$(echo "SET @__tenant='$T1'; SHOW FULL FIELDS FROM platform_users;" | app)"
+  check "information_schema.TABLES readable" '^1$' \
+    "$(echo "SET @__tenant='$T1'; SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders';" | app)"
+  check "information_schema.PROCESSLIST refused" 'system_schema' \
+    "$(echo "SET @__tenant='$T1'; SELECT INFO FROM information_schema.PROCESSLIST;" | app)"
   check "a * session that changed sql_mode cannot bind a tenant" "sql_mode has ANSI_QUOTES" \
     "$(echo "SET @__tenant='$TALL'; SET sql_mode='ANSI_QUOTES'; SET @__tenant='$T1'; $ORACLE_LEAK" | app)"
   check "a * session that left sql_mode alone can" "^$d1\$" \

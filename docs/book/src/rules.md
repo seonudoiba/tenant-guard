@@ -84,13 +84,19 @@ rows.
 | `START TRANSACTION`, `COMMIT`, `ROLLBACK`, savepoints | Pass |
 | `USE app` | Passes for a guarded database; `USE other_db` is refused (`foreign_schema`) |
 | `SHOW VARIABLES`, `SHOW STATUS`, `SHOW COLLATION`, `SHOW CHARACTER SET` | Pass |
-| `SHOW [FULL] TABLES [FROM db] [LIKE '…']` | Passes for a guarded database; `WHERE` is refused, as it could hold a subquery |
+| `SHOW [FULL] TABLES [FROM db] [LIKE '…' \| WHERE …]` | Passes for a guarded database; a `WHERE` with a subquery or a stored function is refused |
+| `SHOW WARNINGS`, `SHOW ERRORS` (also `LIMIT` and `COUNT(*)`) | Pass |
+| `SHOW [FULL] COLUMNS FROM t`, `SHOW INDEX FROM t`, `SHOW CREATE TABLE t` | Pass for a registry table that isn't `deny` |
+| `SELECT … FROM information_schema.TABLES` (also `SCHEMATA`, `COLUMNS`, `STATISTICS`, `KEY_COLUMN_USAGE`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`, `CHARACTER_SETS`, `COLLATIONS`, `ENGINES`) | Read without a filter: they describe the schema, not the rows |
 | DDL (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`), `GRANT`, `CALL`, `LOCK TABLES`, `HANDLER`, SQL `PREPARE` / `EXECUTE` | Refused: `forbidden_statement` |
 | `SELECT … INTO OUTFILE` | Refused: `unparseable` |
 | `LOAD_FILE()` | Refused: `unknown_function` |
-| `SHOW COLUMNS`, `SHOW CREATE TABLE` and other `SHOW` statements | Refused: `forbidden_statement` |
+| Other `SHOW` statements (`PROCESSLIST`, `GRANTS`, `ENGINE`, `CREATE VIEW`, …) | Refused: `forbidden_statement` |
 | `SELECT my_func(1)`, `SELECT app.leak()` | Refused: `unknown_function`; only built-in functions may be called |
-| `SELECT * FROM information_schema.tables` | Refused: `system_schema` |
+| `SELECT * FROM information_schema.PROCESSLIST`, other `information_schema` views, `performance_schema`, `mysql`, `sys` | Refused: `system_schema` |
+| `UPDATE IGNORE`, `UPDATE LOW_PRIORITY`, `DELETE LOW_PRIORITY QUICK IGNORE` | Rewritten like the plain form; the modifiers are kept |
+| `UPDATE a, b SET …` | Rewritten as `UPDATE a CROSS JOIN b SET …`, which MySQL reads the same way; every table is filtered |
+| `SELECT … LOCK IN SHARE MODE` | Rewritten like the plain form; the lock clause is kept |
 | `SELECT * FROM other_db.orders` | Refused: `foreign_schema` |
 | `SELECT * FROM unknown_table` | Refused: `unknown_table` |
 | `WITH orders AS (SELECT 1) SELECT * FROM orders` | Refused: `cte_shadows_table` |

@@ -1,0 +1,147 @@
+---
+source: crates/tg-sql/tests/rewrite.rs
+expression: "run(&[\"SHOW WARNINGS\", \"show warnings limit 5\", \"SHOW WARNINGS LIMIT 2, 5\",\n\"SHOW COUNT(*) WARNINGS\", \"SHOW ERRORS\", \"SHOW WARNINGS LIMIT (SELECT 1)\",\n\"SHOW WARNINGS WHERE Level = 'Note'\", \"SHOW PROCESSLIST\",\n\"SHOW FULL PROCESSLIST\", \"SHOW ENGINE INNODB STATUS\", \"SHOW GRANTS\",\n\"SHOW BINLOG EVENTS\", \"SHOW STATUS LIKE 'Threads%'\",\n\"SHOW FULL FIELDS FROM orders\",\n\"SHOW FULL COLUMNS FROM `orders` FROM app LIKE 'id%'\",\n\"SHOW COLUMNS FROM app.order_lines WHERE Field = 'qty'\",\n\"SHOW COLUMNS FROM orders WHERE Field IN (SELECT status FROM orders WHERE tenant_id = 7)\",\n\"SHOW COLUMNS FROM orders WHERE leak(Field)\",\n\"SHOW COLUMNS FROM platform_users\", \"SHOW COLUMNS FROM other_db.orders\",\n\"SHOW COLUMNS FROM mysql.user\", \"SHOW COLUMNS FROM unknown_table\",\n\"SHOW INDEX FROM orders\", \"SHOW KEYS FROM `orders` FROM app\",\n\"SHOW INDEXES IN app.orders\", \"SHOW EXTENDED INDEX FROM orders\",\n\"SHOW INDEX FROM platform_users\",\n\"SHOW INDEX FROM orders WHERE Key_name = 'PRIMARY'\",\n\"SHOW INDEX FROM orders FROM other_db\", \"SHOW CREATE TABLE orders\",\n\"SHOW CREATE TABLE app.countries\", \"SHOW CREATE TABLE platform_users\",\n\"SHOW CREATE VIEW orders\", \"SHOW CREATE PROCEDURE p\",\n\"SHOW FULL TABLES WHERE table_type = 'BASE TABLE'\",\n\"SHOW TABLES WHERE Tables_in_app IN (SELECT status FROM orders)\",\n\"SHOW TABLES WHERE EXISTS (SELECT 1 FROM orders WHERE total > 100)\",\n\"SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()\",\n\"SELECT column_name FROM information_schema.statistics WHERE index_name = 'PRIMARY' AND table_schema = database() AND table_name = 'orders'\",\n\"SELECT table_name FROM (SELECT * FROM information_schema.tables WHERE table_schema = database()) _subquery WHERE _subquery.table_type = 'BASE TABLE' AND _subquery.table_name = 'orders'\",\n\"SELECT t.TABLE_NAME, o.id FROM information_schema.TABLES t JOIN orders o ON o.status = t.TABLE_NAME\",\n\"SELECT * FROM information_schema.PROCESSLIST\",\n\"SELECT * FROM information_schema.innodb_trx\",\n\"SELECT * FROM information_schema.column_statistics\",\n\"SELECT * FROM performance_schema.events_statements_history\",\n\"SELECT * FROM mysql.user\",\n\"UPDATE information_schema.tables SET table_comment = 'x'\",\n\"DELETE FROM information_schema.tables\",])"
+---
+SHOW WARNINGS
+  => PASS
+
+show warnings limit 5
+  => PASS
+
+SHOW WARNINGS LIMIT 2, 5
+  => PASS
+
+SHOW COUNT(*) WARNINGS
+  => PASS
+
+SHOW ERRORS
+  => PASS
+
+SHOW WARNINGS LIMIT (SELECT 1)
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW WARNINGS WHERE Level = 'Note'
+  => REFUSE unparseable: sql parser error: Expected: end of statement, found: = at Line: 1, Column: 27
+
+SHOW PROCESSLIST
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW FULL PROCESSLIST
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW ENGINE INNODB STATUS
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW GRANTS
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW BINLOG EVENTS
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW STATUS LIKE 'Threads%'
+  => PASS
+
+SHOW FULL FIELDS FROM orders
+  => PASS
+
+SHOW FULL COLUMNS FROM `orders` FROM app LIKE 'id%'
+  => PASS
+
+SHOW COLUMNS FROM app.order_lines WHERE Field = 'qty'
+  => PASS
+
+SHOW COLUMNS FROM orders WHERE Field IN (SELECT status FROM orders WHERE tenant_id = 7)
+  => REFUSE forbidden_statement: SHOW COLUMNS WHERE may not hold a subquery
+
+SHOW COLUMNS FROM orders WHERE leak(Field)
+  => REFUSE unknown_function: `leak` is not a built-in function
+
+SHOW COLUMNS FROM platform_users
+  => REFUSE deny_table: `platform_users`
+
+SHOW COLUMNS FROM other_db.orders
+  => REFUSE foreign_schema: `other_db.orders`
+
+SHOW COLUMNS FROM mysql.user
+  => REFUSE system_schema: `mysql.user`
+
+SHOW COLUMNS FROM unknown_table
+  => REFUSE unknown_table: `unknown_table` is not in the registry
+
+SHOW INDEX FROM orders
+  => PASS
+
+SHOW KEYS FROM `orders` FROM app
+  => PASS
+
+SHOW INDEXES IN app.orders
+  => PASS
+
+SHOW EXTENDED INDEX FROM orders
+  => REFUSE unparseable: sql parser error: EXTENDED/FULL are not supported with this type of SHOW query
+
+SHOW INDEX FROM platform_users
+  => REFUSE deny_table: `platform_users`
+
+SHOW INDEX FROM orders WHERE Key_name = 'PRIMARY'
+  => REFUSE unparseable: sql parser error: Expected: end of statement, found: = at Line: 1, Column: 39
+
+SHOW INDEX FROM orders FROM other_db
+  => REFUSE foreign_schema: `other_db.orders`
+
+SHOW CREATE TABLE orders
+  => PASS
+
+SHOW CREATE TABLE app.countries
+  => PASS
+
+SHOW CREATE TABLE platform_users
+  => REFUSE deny_table: `platform_users`
+
+SHOW CREATE VIEW orders
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW CREATE PROCEDURE p
+  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+
+SHOW FULL TABLES WHERE table_type = 'BASE TABLE'
+  => PASS
+
+SHOW TABLES WHERE Tables_in_app IN (SELECT status FROM orders)
+  => REFUSE forbidden_statement: SHOW TABLES WHERE may not hold a subquery
+
+SHOW TABLES WHERE EXISTS (SELECT 1 FROM orders WHERE total > 100)
+  => REFUSE forbidden_statement: SHOW TABLES WHERE may not hold a subquery
+
+SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+  => PASS
+
+SELECT column_name FROM information_schema.statistics WHERE index_name = 'PRIMARY' AND table_schema = database() AND table_name = 'orders'
+  => PASS
+
+SELECT table_name FROM (SELECT * FROM information_schema.tables WHERE table_schema = database()) _subquery WHERE _subquery.table_type = 'BASE TABLE' AND _subquery.table_name = 'orders'
+  => PASS
+
+SELECT t.TABLE_NAME, o.id FROM information_schema.TABLES t JOIN orders o ON o.status = t.TABLE_NAME
+  => REWRITE SELECT t.TABLE_NAME, o.id FROM information_schema.TABLES t JOIN orders o ON o.status = t.TABLE_NAME WHERE o.tenant_id = 42
+
+SELECT * FROM information_schema.PROCESSLIST
+  => REFUSE system_schema: `information_schema.PROCESSLIST`
+
+SELECT * FROM information_schema.innodb_trx
+  => REFUSE system_schema: `information_schema.innodb_trx`
+
+SELECT * FROM information_schema.column_statistics
+  => REFUSE system_schema: `information_schema.column_statistics`
+
+SELECT * FROM performance_schema.events_statements_history
+  => REFUSE system_schema: `performance_schema.events_statements_history`
+
+SELECT * FROM mysql.user
+  => REFUSE system_schema: `mysql.user`
+
+UPDATE information_schema.tables SET table_comment = 'x'
+  => REFUSE global_write: column `table_comment`
+
+DELETE FROM information_schema.tables
+  => REFUSE global_write: `tables`

@@ -32,11 +32,23 @@ INSERT INTO orders (id, total) VALUES ROW(1, 10), ROW(2, 20);
 INSERT LOW_PRIORITY INTO orders (customer_id) VALUES (5);
 INSERT DELAYED INTO orders (customer_id) VALUES (5);
 INSERT HIGH_PRIORITY INTO orders (customer_id) VALUES (5);
--- sqlparser reads LOW_PRIORITY and IGNORE here as the table name (and `orders`
--- as its alias), so these are refused as unknown_table: safe, but the reason is
--- wrong and UPDATE IGNORE is common. Upstream: no issue found (searched 2026-12-24).
+-- sqlparser reads UPDATE and DELETE modifiers as the table name, and cannot
+-- read LOCK IN SHARE MODE or comma-separated tables in UPDATE: the proxy takes
+-- them out before parsing (crates/tg-sql/src/compat.rs) and puts the modifiers
+-- and the lock back into the rewrite.
 UPDATE LOW_PRIORITY orders SET status = 'x' WHERE id = 1;
 UPDATE IGNORE orders SET status = 'x' WHERE id = 1;
+UPDATE LOW_PRIORITY IGNORE orders SET status = 'x' ORDER BY id LIMIT 10;
+UPDATE /*+ NO_ICP(orders) */ IGNORE orders SET status = 'x' WHERE id = 1;
+DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE id = 1;
+DELETE QUICK FROM order_lines WHERE qty = 0;
+SELECT * FROM orders WHERE id = 3 LOCK IN SHARE MODE;
+SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.id = 3 lock in share mode;
+SELECT 'LOCK IN SHARE MODE' FROM orders;
+UPDATE orders o, customers c SET o.country = c.country WHERE c.id = o.customer_id;
+UPDATE IGNORE orders o, customers c, order_lines l SET l.qty = 0 WHERE c.id = o.customer_id AND l.order_id = o.id;
+UPDATE orders o, platform_users p SET o.status = p.email WHERE p.id = 1;
+UPDATE orders o, (SELECT id FROM customers WHERE country = 'NG') c SET o.status = 'ng' WHERE o.customer_id = c.id;
 SELECT * FROM orders ORDER BY id OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY;
 SELECT * FROM orders o WHERE o.id = 1 UNION SELECT * FROM orders o2 WHERE o2.id = 2 ORDER BY 1 LIMIT 1;
 SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders;

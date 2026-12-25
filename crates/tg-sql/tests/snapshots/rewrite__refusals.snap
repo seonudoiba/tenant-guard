@@ -15,7 +15,7 @@ SELECT * FROM other_db.orders
   => REFUSE foreign_schema: `other_db.orders` is in an unguarded schema
 
 SELECT * FROM information_schema.tables
-  => REFUSE system_schema: `information_schema.tables`
+  => PASS
 
 SELECT * FROM orders; SELECT * FROM invoices
   => REFUSE multi_statement: expected one statement, found 2

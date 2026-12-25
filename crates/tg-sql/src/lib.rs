@@ -5,6 +5,7 @@
 //! tenant, or refuse it.
 
 pub mod cache;
+mod compat;
 mod functions;
 mod refusal;
 mod rewrite;

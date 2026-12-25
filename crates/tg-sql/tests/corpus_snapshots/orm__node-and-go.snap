@@ -41,10 +41,10 @@ UPDATE `orders` SET `deleted_at`='2026-12-24 10:00:00.123' WHERE `orders`.`id` =
   => REWRITE UPDATE `orders` SET `deleted_at` = '2026-12-24 10:00:00.123' WHERE (`orders`.`id` = 17 AND `orders`.`deleted_at` IS NULL) AND `orders`.tenant_id = 42
 
 SHOW FULL TABLES WHERE table_type = 'BASE TABLE'
-  => REFUSE forbidden_statement: SHOW TABLES may filter only with LIKE
+  => PASS
 
 SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
-  => REFUSE system_schema: `information_schema.TABLES`
+  => PASS
 
 SHOW VARIABLES LIKE 'version'
   => PASS

@@ -3,15 +3,6 @@
 -- The corpus test fails when one starts parsing, so it can move to its folder.
 -- Upstream: https://github.com/apache/datafusion-sqlparser-rs
 
--- Shared row lock, the pre-8.0 spelling of FOR SHARE. Older ORMs and Laravel's
--- sharedLock() on MySQL 5.7 grammars send it. FOR SHARE parses.
--- Upstream: no issue found (searched 2026-12-24).
-SELECT * FROM orders WHERE id = 3 LOCK IN SHARE MODE;
-
--- Multi-table UPDATE with comma-separated tables. The JOIN form parses.
--- Upstream: no issue found (searched 2026-12-24).
-UPDATE orders o, customers c SET o.country = c.country WHERE c.id = o.customer_id;
-
 -- Compound interval units (YEAR_MONTH, DAY_HOUR, ...) in EXTRACT and INTERVAL.
 -- Upstream: https://github.com/apache/datafusion-sqlparser-rs/issues/2693 (open).
 SELECT EXTRACT(YEAR_MONTH FROM created_at) FROM orders;
@@ -37,10 +28,6 @@ SELECT * FROM orders WHERE id = 1 INTO @x;
 -- MySQL 8.0's TABLE statement.
 -- Upstream: no issue found (searched 2026-12-24).
 TABLE orders;
-
--- DELETE modifiers after LOW_PRIORITY (QUICK, IGNORE).
--- Upstream: no issue found (searched 2026-12-24).
-DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE id = 1;
 
 -- MariaDB's LIMIT ROWS EXAMINED.
 -- Upstream: no issue found (searched 2026-12-24).

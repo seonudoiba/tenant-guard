@@ -44,4 +44,4 @@ select @@session.transaction_read_only
   => PASS
 
 SHOW WARNINGS
-  => REFUSE forbidden_statement: statement is not allowed in a tenant session
+  => PASS

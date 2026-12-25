@@ -6,14 +6,13 @@
 //! - Outside `corpus/unparseable/`, every statement must parse.
 //! - In `corpus/unparseable/`, every statement must still fail to parse: one that
 //!   starts parsing (a parser upgrade) fails the test until it is moved.
-//! - Every rewrite must parse again.
+//! - Every rewrite must parse again (as the proxy reads it).
 //! - The plan cache must give exactly what a full analysis gives, also with every
 //!   literal changed.
 
 use std::path::{Path, PathBuf};
 
 use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use tg_policy::{Registry, Tenant, TenantId};
 use tg_sql::{CacheResult, Context, Outcome, PlanCache, Reason, analyze};
@@ -85,6 +84,8 @@ fn corpus() {
     let reg = registry();
     let tenant = Tenant::One(TenantId::Int(42));
     let ctx = Context { registry: &reg, tenant: &tenant, strict: false, mariadb: false };
+    let all = Tenant::All;
+    let platform = Context { tenant: &all, ..ctx };
     let files = files();
     assert!(!files.is_empty(), "no corpus files found in {}", corpus_dir().display());
     let mut problems = Vec::new();
@@ -102,8 +103,10 @@ fn corpus() {
                 problems.push(format!("{dir}/{file}: does not parse; fix it or move it to unparseable/:\n  {sql}"));
             }
             if let Outcome::Rewrite { sql: rewritten, .. } = &a.outcome {
-                if let Err(e) = Parser::parse_sql(&MySqlDialect {}, rewritten) {
-                    problems.push(format!("{dir}/{file}: the rewrite does not parse ({e}):\n  {rewritten}"));
+                // Through analyze, which reads the MySQL syntax the proxy puts
+                // back into rewrites (LOCK IN SHARE MODE, UPDATE IGNORE).
+                if let Outcome::Refuse(r) = analyze(rewritten, &platform).outcome {
+                    problems.push(format!("{dir}/{file}: the rewrite does not parse ({}):\n  {rewritten}", r.detail));
                 }
             }
             snap.push_str(&format!("{sql}\n  => {}\n\n", describe(&a.outcome)));

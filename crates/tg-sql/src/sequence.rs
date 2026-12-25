@@ -277,16 +277,16 @@ pub(crate) fn normalize(sql: &str) -> Option<String> {
 
 /// Maps the tokenizer's (line, column) locations, counted in characters from
 /// 1, to byte offsets.
-struct LineOffsets(Vec<usize>);
+pub(crate) struct LineOffsets(Vec<usize>);
 
 impl LineOffsets {
-    fn new(sql: &str) -> Self {
+    pub(crate) fn new(sql: &str) -> Self {
         let mut starts = vec![0];
         starts.extend(sql.match_indices('\n').map(|(i, _)| i + 1));
         LineOffsets(starts)
     }
 
-    fn byte(&self, sql: &str, loc: Location) -> Option<usize> {
+    pub(crate) fn byte(&self, sql: &str, loc: Location) -> Option<usize> {
         let line_start = *self.0.get(usize::try_from(loc.line).ok()?.checked_sub(1)?)?;
         let col = usize::try_from(loc.column).ok()?.checked_sub(1)?;
         let line = &sql[line_start..];

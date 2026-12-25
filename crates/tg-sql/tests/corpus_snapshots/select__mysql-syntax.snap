@@ -101,10 +101,43 @@ INSERT HIGH_PRIORITY INTO orders (customer_id) VALUES (5)
   => REWRITE INSERT HIGH_PRIORITY INTO orders (customer_id, tenant_id) VALUES (5, 42)
 
 UPDATE LOW_PRIORITY orders SET status = 'x' WHERE id = 1
-  => REFUSE unknown_table: `LOW_PRIORITY` is not in the registry
+  => REWRITE UPDATE LOW_PRIORITY orders SET status = 'x' WHERE (id = 1) AND orders.tenant_id = 42
 
 UPDATE IGNORE orders SET status = 'x' WHERE id = 1
-  => REFUSE unknown_table: `IGNORE` is not in the registry
+  => REWRITE UPDATE IGNORE orders SET status = 'x' WHERE (id = 1) AND orders.tenant_id = 42
+
+UPDATE LOW_PRIORITY IGNORE orders SET status = 'x' ORDER BY id LIMIT 10
+  => REWRITE UPDATE LOW_PRIORITY IGNORE orders SET status = 'x' WHERE orders.tenant_id = 42 ORDER BY id LIMIT 10
+
+UPDATE /*+ NO_ICP(orders) */ IGNORE orders SET status = 'x' WHERE id = 1
+  => REWRITE UPDATE /*+ NO_ICP(orders) */ IGNORE orders SET status = 'x' WHERE (id = 1) AND orders.tenant_id = 42
+
+DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE id = 1
+  => REWRITE DELETE LOW_PRIORITY QUICK IGNORE FROM orders WHERE (id = 1) AND orders.tenant_id = 42
+
+DELETE QUICK FROM order_lines WHERE qty = 0
+  => REWRITE DELETE QUICK FROM order_lines WHERE (qty = 0) AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = order_lines.order_id) AND __tg_p1.tenant_id = 42)
+
+SELECT * FROM orders WHERE id = 3 LOCK IN SHARE MODE
+  => REWRITE SELECT * FROM orders WHERE (id = 3) AND orders.tenant_id = 42 LOCK IN SHARE MODE
+
+SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.id = 3 lock in share mode
+  => REWRITE SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE (o.id = 3) AND o.tenant_id = 42 AND c.tenant_id = 42 LOCK IN SHARE MODE
+
+SELECT 'LOCK IN SHARE MODE' FROM orders
+  => REWRITE SELECT 'LOCK IN SHARE MODE' FROM orders WHERE orders.tenant_id = 42
+
+UPDATE orders o, customers c SET o.country = c.country WHERE c.id = o.customer_id
+  => REWRITE UPDATE orders o CROSS JOIN customers c SET o.country = c.country WHERE (c.id = o.customer_id) AND o.tenant_id = 42 AND c.tenant_id = 42
+
+UPDATE IGNORE orders o, customers c, order_lines l SET l.qty = 0 WHERE c.id = o.customer_id AND l.order_id = o.id
+  => REWRITE UPDATE IGNORE orders o CROSS JOIN customers c CROSS JOIN order_lines l SET l.qty = 0 WHERE (c.id = o.customer_id AND l.order_id = o.id) AND o.tenant_id = 42 AND c.tenant_id = 42 AND EXISTS (SELECT 1 FROM orders AS __tg_p1 WHERE (__tg_p1.id = l.order_id) AND __tg_p1.tenant_id = 42)
+
+UPDATE orders o, platform_users p SET o.status = p.email WHERE p.id = 1
+  => REFUSE deny_table: `platform_users`
+
+UPDATE orders o, (SELECT id FROM customers WHERE country = 'NG') c SET o.status = 'ng' WHERE o.customer_id = c.id
+  => REWRITE UPDATE orders o CROSS JOIN (SELECT id FROM customers WHERE (country = 'NG') AND customers.tenant_id = 42) c SET o.status = 'ng' WHERE (o.customer_id = c.id) AND o.tenant_id = 42
 
 SELECT * FROM orders ORDER BY id OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY
   => REWRITE SELECT * FROM orders WHERE orders.tenant_id = 42 ORDER BY id OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY
