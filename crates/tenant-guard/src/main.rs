@@ -5,6 +5,7 @@ mod check;
 mod config;
 mod draft;
 mod reload;
+mod report;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,7 +42,11 @@ enum Command {
     Reload,
     /// Check that the running proxy answers on its admin endpoint (GET
     /// /healthz); exits non-zero if not. For container health checks.
-    Health,
+    Health {
+        /// Check readiness instead (GET /readyz): the database answers too.
+        #[arg(long)]
+        ready: bool,
+    },
     /// Signed tenant tokens.
     Token {
         #[command(subcommand)]
@@ -51,6 +56,11 @@ enum Command {
     Registry {
         #[command(subcommand)]
         command: RegistryCommand,
+    },
+    /// Audit-log tools.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
     },
     /// Print the password hashes for a [[frontend.users]] entry. Reads the
     /// password from standard input, so it stays out of shell history.
@@ -116,6 +126,29 @@ enum RegistryCommand {
 }
 
 #[derive(Subcommand)]
+enum AuditCommand {
+    /// Summarize audit logs: decisions, refusals grouped by reason and
+    /// statement, and the statements that would be rewritten.
+    ///
+    /// Each refusal group has a stable id. List the ids you have looked at in
+    /// an explained file (one id per line, then a note); with --check the
+    /// command exits 1 while any refusal group is not in it. Needs no config.
+    Report {
+        /// Audit log files (JSON lines). Reads standard input without any, or for `-`.
+        files: Vec<PathBuf>,
+        /// File of refusal group ids that have been looked at.
+        #[arg(long)]
+        explained: Option<PathBuf>,
+        /// How many would-rewrite shapes to list.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Exit 1 if a refusal group is not in the explained file.
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum TokenCommand {
     /// Sign a token (for tests, cron jobs and scripts).
     Sign {
@@ -156,6 +189,9 @@ async fn main() -> anyhow::Result<()> {
     let base = base_dir(&cli.config);
     if let Command::Registry { command } = cli.command {
         return registry(command, &cli.config, &base).await;
+    }
+    if let Command::Audit { command: AuditCommand::Report { files, explained, top, check } } = cli.command {
+        return report::run(&report::Options { files, explained, top, check });
     }
     if let Command::HashPassword { unsalted } = cli.command {
         return hash_password(unsalted);
@@ -206,11 +242,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Run => run(cfg, &cli.config, &base).await,
         Command::Reload => reload::request(&cfg).await,
-        Command::Health => {
-            println!("{}", admin::call(&cfg.listen.admin_addr, "GET", "/healthz").await?);
+        Command::Health { ready } => {
+            let path = if ready { "/readyz" } else { "/healthz" };
+            println!("{}", admin::call(&cfg.listen.admin_addr, "GET", path).await?);
             Ok(())
         }
-        Command::Registry { .. } | Command::HashPassword { .. } => unreachable!("handled above"),
+        Command::Registry { .. } | Command::HashPassword { .. } | Command::Audit { .. } => unreachable!("handled above"),
     }
 }
 

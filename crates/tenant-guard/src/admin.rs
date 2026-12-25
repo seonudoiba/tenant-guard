@@ -1,5 +1,6 @@
-//! Admin endpoint over plain HTTP/1.1: `GET /healthz`, `GET /metrics`, and
-//! `POST /reload` (re-read the config file; see reload.rs). Also the client
+//! Admin endpoint over plain HTTP/1.1: `GET /healthz` (the proxy runs),
+//! `GET /readyz` (and the database answers), `GET /metrics`, and `POST /reload`
+//! (re-read the config file; see reload.rs). Also the client
 //! side, for `tenant-guard reload` and `tenant-guard health`.
 
 use std::sync::Arc;
@@ -27,6 +28,10 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>, reloader: Arc<Rel
             let path = words.next().unwrap_or("/");
             let (status, ctype, body) = match (method, path) {
                 ("GET", "/healthz") => ("200 OK", "text/plain", "ok\n".to_owned()),
+                ("GET", "/readyz") => match backend_ready(&shared.cfg.backend_addr).await {
+                    Ok(()) => ("200 OK", "text/plain", "ready\n".to_owned()),
+                    Err(e) => ("503 Service Unavailable", "text/plain", format!("not ready: {e}\n")),
+                },
                 ("GET", "/metrics") => ("200 OK", "text/plain; version=0.0.4", shared.metrics()),
                 // Reading files is quick, but keep it off the async workers.
                 ("POST", "/reload") => match tokio::task::spawn_blocking(move || reloader.reload()).await {
@@ -44,6 +49,34 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>, reloader: Arc<Rel
             let _ = stream.write_all(resp.as_bytes()).await;
         });
     }
+}
+
+/// Whether the database accepts connections: it answers a TCP connection with a
+/// MySQL greeting, not an error packet (such as "too many connections" or a
+/// blocked host). Doesn't log in, so it costs the database almost nothing.
+async fn backend_ready(addr: &str) -> Result<(), String> {
+    let check = async {
+        let mut s = tokio::net::TcpStream::connect(addr).await.map_err(|e| format!("database unreachable: {e}"))?;
+        // Packet header (3 bytes length, 1 byte sequence), then the first byte:
+        // 10 for a protocol 10 greeting, 0xff for an error.
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).await.map_err(|e| format!("database closed the connection: {e}"))?;
+        match head[4] {
+            10 => Ok(()),
+            0xff => {
+                let len = usize::from(head[0]) | usize::from(head[1]) << 8 | usize::from(head[2]) << 16;
+                let mut rest = vec![0u8; len.saturating_sub(1).min(512)];
+                let _ = s.read_exact(&mut rest).await;
+                // Error code (2 bytes), then the message.
+                let msg = rest.get(2..).map(String::from_utf8_lossy).unwrap_or_default();
+                Err(format!("database refused the connection: {}", msg.trim_start_matches('#')))
+            }
+            b => Err(format!("unexpected greeting from the database (first byte {b:#04x})")),
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), check)
+        .await
+        .map_err(|_| "database did not answer within 3 s".to_owned())?
 }
 
 /// Sends one request to a running proxy's admin endpoint (bound to `addr`) and

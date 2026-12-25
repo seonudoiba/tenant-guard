@@ -113,9 +113,10 @@ startupProbe:
     command: ["tenant-guard", "health"]
   periodSeconds: 1
   failureThreshold: 30
+# Ready only while the database answers too (GET /readyz).
 readinessProbe:
   exec:
-    command: ["tenant-guard", "health"]
+    command: ["tenant-guard", "health", "--ready"]
   periodSeconds: 10
   timeoutSeconds: 5
 livenessProbe:

@@ -101,7 +101,7 @@ service:
   nodePort: null                 # for type NodePort
   annotations: {}
 
-# The admin endpoint (/healthz, /metrics, POST /reload) listens on 127.0.0.1
+# The admin endpoint (/healthz, /readyz, /metrics, POST /reload) listens on 127.0.0.1
 # unless metrics are enabled; it then listens on all addresses and the Service
 # gets a metrics port. Anything that reaches it can trigger a reload: restrict it
 # with a NetworkPolicy.

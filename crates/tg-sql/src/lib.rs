@@ -6,6 +6,7 @@
 
 pub mod cache;
 mod compat;
+mod fingerprint;
 mod functions;
 mod refusal;
 mod rewrite;
@@ -14,6 +15,7 @@ mod strict;
 
 pub use refusal::{Reason, Refusal};
 pub use cache::{CacheResult, PlanCache};
+pub use fingerprint::fingerprint;
 pub use rewrite::{
     Analysis, Context, KeyValue, Outcome, ParentCheck, StatementKind, analyze, lexical_sql_mode, parent_check_sql,
 };

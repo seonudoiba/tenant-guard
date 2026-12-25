@@ -66,10 +66,17 @@ Some details:
 
    Run `registry check` until it reports no errors. Watch
    `tg_statements_total{decision="would_refuse"}` fall to zero.
-3. **Enforce.** Set `mode = "enforce"` and [reload](runbook.md#change-the-config).
+   `tenant-guard audit report` groups the `would_refuse` lines by statement;
+   keep an [explained file](audit-log.md#explained-refusals) of the groups you
+   have dealt with.
+3. **Gate the switch.** Before you enforce, run
+   `tenant-guard audit report --explained explained.txt --check` over at least
+   a week of logs that include your busiest days, monthly jobs and deploys. It
+   passes when every refusal is explained.
+4. **Enforce.** Set `mode = "enforce"` and [reload](runbook.md#change-the-config).
    No restart is needed. From then on, statements are rewritten or refused.
    With several databases, enforce one at a time.
-4. **Strict, if you want it.** `strict` also turns statements that ask for
+5. **Strict, if you want it.** `strict` also turns statements that ask for
    another tenant's rows into errors, instead of empty results. That catches
    bugs earlier, but breaks code that relies on such queries returning nothing.
 

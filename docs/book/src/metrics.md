@@ -1,7 +1,10 @@
 # Metrics
 
 `GET /metrics` on `admin_addr` serves Prometheus text format. `GET /healthz`
-answers `ok` while the proxy runs.
+answers `ok` while the proxy runs. `GET /readyz` answers `ready` while the
+database answers too, and 503 with the reason when it doesn't. It opens a TCP
+connection to `[backend] addr` and reads the greeting, without logging in. Use
+it for readiness probes and load-balancer health checks.
 
 The admin endpoint listens on `127.0.0.1:9307` by default. Anything that can
 reach it can also `POST /reload`, so don't expose it beyond your monitoring.
@@ -17,6 +20,7 @@ reach it can also `POST /reload`, so don't expose it beyond your monitoring.
 | `tg_bind_failures_total` | counter | | Rejected tenant tokens |
 | `tg_backend_errors_total` | counter | | Failed connections or logins to the database |
 | `tg_platform_statements_total` | counter | | Statements in `*` and `*:ro` sessions |
+| `tg_platform_unexpected_actor_total` | counter | | `*` and `*:ro` bindings by an actor that isn't in `[policy] platform_actors` |
 | `tg_decision_seconds` | histogram | `cache`: `hit`, `miss`, `uncacheable`, `bypass`, `disabled` | Time from receiving a statement to forwarding or refusing it |
 | `tg_plan_cache_lookups_total` | counter | `result`: `hit`, `miss`, `uncacheable`, `bypass` | Plan cache lookups |
 | `tg_plan_cache_entries` | gauge | | Statement shapes in the plan cache |

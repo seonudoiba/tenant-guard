@@ -13,7 +13,8 @@ directory. Every command takes `-c`.
 | `run` | Runs the proxy |
 | `check-config` | Loads and checks the config, including keys, hashes, TLS files and the registry, then exits. Prints `configuration OK` |
 | `reload` | Asks the running proxy to reload its config, through `POST /reload` on `admin_addr`, and prints the result. Exits non-zero if the new config is refused |
-| `health` | Checks that the running proxy answers `GET /healthz` on `admin_addr`. Exits non-zero if not. For container health checks |
+| `health [--ready]` | Checks that the running proxy answers `GET /healthz` on `admin_addr`. With `--ready`, checks `GET /readyz` instead: the database answers too. Exits non-zero if not. For container health checks |
+| `audit report [<file>…] [--explained <file>] [--check] [--top <n>]` | Summarizes audit logs: decisions, refusals grouped by reason and statement, and the statements that would be rewritten. Reads standard input without files. Needs no config. See [Audit log](audit-log.md#reports) |
 | `token sign --tenant <id> [--actor <a>] [--ttl <seconds>]` | Signs a token with the config's keys. `--tenant` takes an id, `*` or `*:ro`; `--ttl` defaults to 3600 |
 | `token verify <token>` | Checks a token and prints its tenant, actor and expiry |
 | `registry draft` | Reads `information_schema` and writes a draft registry. See [The table registry](registry.md#generate-a-draft) |

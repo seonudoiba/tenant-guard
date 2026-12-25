@@ -10,10 +10,12 @@ rust-version.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tg-observe = { version = "0.0.1", path = "../tg-observe" }
 tg-policy = { version = "0.0.1", path = "../tg-policy" }
 tg-protocol = { version = "0.0.1", path = "../tg-protocol" }
 tg-proxy = { version = "0.0.1", path = "../tg-proxy" }
+tg-sql = { version = "0.0.1", path = "../tg-sql" }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
 toml = "1.2.3"
 tracing = "0.1.45"
