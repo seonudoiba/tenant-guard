@@ -1,0 +1,67 @@
+name: Fuzz
+
+# Every target nightly, and a short run when the targets change. The milestones
+# ask for 24 h without a crash before each minor release: the nightly runs add
+# up to that (4 targets x 50 min a night), or run it by hand with longer limits.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  push:
+    branches: [main]
+    paths: ["fuzz/**", ".github/workflows/fuzz.yml"]
+  pull_request:
+    paths: ["fuzz/**", ".github/workflows/fuzz.yml"]
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target (at most 20000)
+        default: "3000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [packet_codec, handshake_response, parse_and_rewrite, token]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      # The corpus grows from run to run.
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Seed the SQL target with the corpus
+        if: matrix.target == 'parse_and_rewrite'
+        run: |
+          mkdir -p fuzz/corpus/parse_and_rewrite
+          i=0
+          for f in corpus/*/*.sql; do
+            grep -v '^--' "$f" | tr '\n' ' ' | tr ';' '\n' | while read -r stmt; do
+              [ -n "$stmt" ] && printf '%s' "$stmt" > "fuzz/corpus/parse_and_rewrite/seed-$(basename "$f" .sql)-$((i++))"
+            done
+          done
+      - name: Run
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '3000' || github.event_name == 'workflow_dispatch' && inputs.seconds || '120' }}
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$SECONDS_PER_TARGET" -max_len=4096
+      - name: Crash input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

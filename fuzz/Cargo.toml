@@ -1,0 +1,52 @@
+# Fuzz targets (cargo-fuzz, nightly Rust). Not part of the main workspace.
+#   cargo +nightly fuzz run parse_and_rewrite
+# .github/workflows/fuzz.yml runs every target nightly.
+[package]
+name = "tenant-guard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tokio = { version = "1", features = ["io-util", "rt"] }
+tg-protocol = { path = "../crates/tg-protocol" }
+tg-policy = { path = "../crates/tg-policy" }
+tg-sql = { path = "../crates/tg-sql" }
+
+# Its own workspace, so the main one's `crates/*` does not pick it up.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "packet_codec"
+path = "fuzz_targets/packet_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake_response"
+path = "fuzz_targets/handshake_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_and_rewrite"
+path = "fuzz_targets/parse_and_rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false

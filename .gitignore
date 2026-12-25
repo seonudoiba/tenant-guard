@@ -4,3 +4,7 @@
 *.snap.new
 /secrets
 tenant-guard.toml
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
