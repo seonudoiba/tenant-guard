@@ -1,0 +1,81 @@
+# Prometheus alert rules for tenant-guard. Load with
+#   rule_files: ["deploy/monitoring/alerts.yml"]
+# or, with the Prometheus Operator, wrap the group in a PrometheusRule.
+# Thresholds are starting points: tune them to your traffic.
+groups:
+  - name: tenant-guard
+    rules:
+      - alert: TenantGuardDown
+        expr: up{job="tenant-guard"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "tenant-guard {{ $labels.instance }} is not answering /metrics"
+
+      # A platform (* or *:ro) session by an actor that is not in
+      # [policy] platform_actors: a token signed for the wrong job, or a leaked key.
+      - alert: TenantGuardUnexpectedPlatformActor
+        expr: increase(tg_platform_unexpected_actor_total[10m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "A * or *:ro binding by an actor not in platform_actors on {{ $labels.instance }}"
+          description: "Look for audit lines with detail unexpected_platform_actor."
+
+      # In enforce mode refusals are application errors; a sudden rise usually
+      # means a deploy that sends SQL the proxy does not accept, or an attack.
+      - alert: TenantGuardRefusalsHigh
+        expr: |
+          sum by (instance) (rate(tg_statements_total{decision="refuse"}[5m]))
+            / clamp_min(sum by (instance) (rate(tg_statements_total[5m])), 1e-9) > 0.01
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 1 % of statements refused on {{ $labels.instance }}"
+          description: "tenant-guard report on the audit log groups them by reason and shape."
+
+      # In observe mode: what enforce would refuse. Not urgent, but should reach zero before switching.
+      - alert: TenantGuardWouldRefuse
+        expr: sum by (instance) (increase(tg_statements_total{decision="would_refuse"}[1h])) > 0
+        for: 6h
+        labels: { severity: info }
+        annotations:
+          summary: "Statements enforce mode would refuse on {{ $labels.instance }}"
+
+      - alert: TenantGuardBindFailures
+        expr: sum by (instance) (rate(tg_bind_failures_total[5m])) > 0.1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Tokens failing to verify on {{ $labels.instance }} (expired, bad signature or key rotation)"
+
+      - alert: TenantGuardBackendErrors
+        expr: sum by (instance) (rate(tg_backend_errors_total[5m])) > 0.5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Backend connection errors on {{ $labels.instance }}"
+
+      - alert: TenantGuardParseErrors
+        expr: sum by (instance) (rate(tg_parse_errors_total[5m])) > 1
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "SQL the proxy cannot parse on {{ $labels.instance }}"
+
+      # Milestone budget: 300 µs p99 on plan cache hits.
+      - alert: TenantGuardSlowDecisions
+        expr: |
+          histogram_quantile(0.99, sum by (instance, le) (rate(tg_decision_seconds_bucket{cache="hit"}[10m]))) > 0.0003
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "p99 decision time on cache hits above 300 µs on {{ $labels.instance }}"
+
+      - alert: TenantGuardLowCacheHitRatio
+        expr: |
+          sum by (instance) (rate(tg_decision_seconds_count{cache="hit"}[30m]))
+            / clamp_min(sum by (instance) (rate(tg_decision_seconds_count{cache=~"hit|miss"}[30m])), 1e-9) < 0.5
+        for: 1h
+        labels: { severity: info }
+        annotations:
+          summary: "Plan cache hit ratio below 50 % on {{ $labels.instance }} (raise limits.plan_cache_mb?)"

@@ -31,6 +31,19 @@ jobs:
       # Lints are warnings in Cargo.toml; this shows them without failing the build.
       - run: cargo clippy --workspace --all-targets --locked
 
+  deploy:
+    name: Deploy files
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Alert rules
+        run: docker run --rm -v "$PWD/deploy/monitoring:/m" --entrypoint promtool prom/prometheus:latest check rules /m/alerts.yml
+      - name: Grafana dashboard is JSON
+        run: python3 -m json.tool deploy/monitoring/grafana-dashboard.json > /dev/null
+      - uses: azure/setup-helm@v4
+      - name: Helm chart
+        run: helm lint deploy/helm/tenant-guard && helm template deploy/helm/tenant-guard > /dev/null
+
   e2e:
     name: E2E (${{ matrix.backend }})
     runs-on: ubuntu-24.04
