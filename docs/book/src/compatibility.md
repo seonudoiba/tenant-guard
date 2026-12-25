@@ -4,13 +4,14 @@
 
 | Database | Status |
 |---|---|
-| MySQL 8.0 | Tested in the end-to-end suite |
-| MariaDB 11.4 | Tested in the end-to-end suite, including sequences |
-| MySQL 8.4, 9.x | Planned for the test matrix |
+| MySQL 8.0 | Tested in the end-to-end suite, on every pull request |
+| MySQL 8.4 LTS | Tested in the end-to-end suite, on every pull request |
+| MariaDB 11.4 | Tested in the end-to-end suite, including sequences, on every pull request |
+| MySQL 9.x | Planned for the test matrix |
 | MariaDB 10.11 | Planned for the test matrix |
 
-To run the end-to-end tests yourself, use `tests/e2e/run.sh` (MySQL) or
-`TG_BACKEND=mariadb tests/e2e/run.sh`.
+To run the end-to-end tests yourself, use `tests/e2e/run.sh` (MySQL 8.0),
+`TG_BACKEND=mysql84 tests/e2e/run.sh` or `TG_BACKEND=mariadb tests/e2e/run.sh`.
 
 ## Clients
 

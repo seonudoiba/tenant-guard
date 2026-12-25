@@ -36,6 +36,7 @@
 - [Audit log](audit-log.md)
 - [Metrics](metrics.md)
 - [Compatibility](compatibility.md)
+- [Stability and versioning](stability.md)
 
 # Operating
 
